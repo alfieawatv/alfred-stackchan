@@ -1,0 +1,263 @@
+diff --git a/stackchan-server/server/internal/cmd/cmd.go b/stackchan-server/server/internal/cmd/cmd.go
+index e143bde..91cec87 100644
+--- a/stackchan-server/server/internal/cmd/cmd.go
++++ b/stackchan-server/server/internal/cmd/cmd.go
+@@ -53,6 +53,32 @@ var (
+ 				ai.HandleWS(r.Response.Writer, r.Request)
+ 			})
+ 
++			// Alfred proactive & health endpoints (+ /vinci/* compatibility)
++			s.BindHandler("/alfred/health", func(r *ghttp.Request) {
++				ai.HandleHealth(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/alfred/say", func(r *ghttp.Request) {
++				ai.HandleSay(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/alfred/desk-arrival", func(r *ghttp.Request) {
++				ai.HandleDeskArrival(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/alfred/briefing", func(r *ghttp.Request) {
++				ai.HandleBriefing(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/alfred/push", func(r *ghttp.Request) {
++				ai.HandlePush(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/vinci/say", func(r *ghttp.Request) {
++				ai.HandleSay(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/vinci/briefing", func(r *ghttp.Request) {
++				ai.HandleBriefing(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/vinci/push", func(r *ghttp.Request) {
++				ai.HandlePush(r.Response.Writer, r.Request)
++			})
++
+ 			// heartBeat
+ 			boot.InitCron()
+ 
+diff --git a/stackchan-server/server/internal/service/ai/gemini_client.go b/stackchan-server/server/internal/service/ai/gemini_client.go
+index eee7797..d0e845f 100644
+--- a/stackchan-server/server/internal/service/ai/gemini_client.go
++++ b/stackchan-server/server/internal/service/ai/gemini_client.go
+@@ -103,6 +103,11 @@ func dialGeminiSession(
+ 				},
+ 			},
+ 		},
++		"realtimeInputConfig": map[string]any{
++			"automaticActivityDetection": map[string]any{
++				"silenceDurationMs": aiInt(ctx, "silence_duration_ms", 1400),
++			},
++		},
+ 		"systemInstruction": map[string]any{
+ 			"parts": []map[string]any{{"text": sysPrompt}},
+ 		},
+@@ -115,6 +120,7 @@ func dialGeminiSession(
+ 		tools := []map[string]any{}
+ 		if enableTools {
+ 			tools = append(tools, haGeminiTools()...)
++			tools = append(tools, extraGeminiTools()...)
+ 			if enableSearch {
+ 				// googleSearch grounding is incompatible with functionDeclarations
+ 				// in Gemini Live — using both causes 1011 after tool calls.
+@@ -355,7 +361,15 @@ func (s *geminiSession) handleServerContent(sc map[string]any) {
+ 	}
+ 	if ot, ok := geminiField(sc, "output_transcription", "outputTranscription").(map[string]any); ok {
+ 		if text, _ := ot["text"].(string); text != "" {
++			before := s.outputTranscript.String()
+ 			s.outputTranscript.WriteString(text)
++			if cb := s.cb.OnEmotion; cb != nil && alfredEmoteDue(before, s.outputTranscript.String()) {
++				go func(said string) {
++					if e := classifyEmotion(said); e != "" {
++						cb(e)
++					}
++				}(s.outputTranscript.String())
++			}
+ 		}
+ 	}
+ 
+@@ -406,7 +420,33 @@ func (s *geminiSession) handleToolCall(tc map[string]any) {
+ 		args := stripArgKeyQuotes(raw)
+ 		g.Log().Infof(s.logCtx, "[GM] tool=%s args=%v", name, args)
+ 
+-		result, dispErr := dispatchHATool(s.ha, name, args)
++		var result string
++		var dispErr error
++		switch name {
++		case "set_emotion":
++			if e, ok := args["emotion"].(string); ok && s.cb.OnEmotion != nil {
++				s.cb.OnEmotion(e)
++				result = "ok"
++			} else {
++				result = "error: missing emotion arg"
++			}
++		case "remember_fact", "remember":
++			result, dispErr = rememberFactTool(args)
++		case "forget_fact", "forget":
++			result, dispErr = forgetFactTool(args)
++		case "list_memories":
++			result, dispErr = listMemoriesTool(args)
++		case "ha_get_calendar_events":
++			result, dispErr = getCalendarEvents(s.ha, args)
++		case "daily_briefing":
++			result, dispErr = dailyBriefing(s.ha, args)
++		case "analyze_camera":
++			result, dispErr = analyzeCamera(args)
++		case "web_search":
++			result, dispErr = webSearch(args)
++		default:
++			result, dispErr = dispatchHATool(s.ha, name, args)
++		}
+ 		if dispErr != nil {
+ 			result = "error: " + dispErr.Error()
+ 		}
+diff --git a/stackchan-server/server/internal/service/ai/provider.go b/stackchan-server/server/internal/service/ai/provider.go
+index 1ddbd06..c0b0b44 100644
+--- a/stackchan-server/server/internal/service/ai/provider.go
++++ b/stackchan-server/server/internal/service/ai/provider.go
+@@ -141,7 +141,8 @@ type RealtimeCallbacks struct {
+ 	OnAudio func([]int16) // 24kHz PCM chunk to play back to the device
+ 	OnStart func()        // model began speaking
+ 	OnStop  func()        // model finished speaking
+-	OnClose func()        // provider connection ended (any reason — error or normal)
++	OnClose   func()       // provider connection ended (any reason — error or normal)
++	OnEmotion func(string) // model wants to change visible emotion (set_emotion tool)
+ }
+ 
+ // dialProvider selects the configured backend and opens a
+@@ -161,6 +162,15 @@ func dialProvider(
+ 	} else {
+ 		g.Log().Warning(ctx, "[HISTORY] could not load conversation context; continuing without history")
+ 	}
++	if live := buildLiveHAContext(ha, aiString(ctx, "alfred_timezone", "Europe/London")); live != "" {
++		sysPrompt += live
++	}
++	if idx := buildHAEntityIndex(ha); idx != "" {
++		sysPrompt += idx
++	}
++	if mem := buildMemoryPromptSection(); mem != "" {
++		sysPrompt += mem
++	}
+ 
+ 	switch provider {
+ 	case "openai_compatible", "tokenhub", "openrouter":
+@@ -172,7 +182,7 @@ func dialProvider(
+ 			return nil, fmt.Errorf("ai.gemini_api_key is required when provider=gemini")
+ 		}
+ 		model := override(p.GeminiModel, aiString(ctx, "gemini_model", "gemini-2.5-flash-preview-native-audio-dialog"))
+-		voice := override(p.GeminiVoice, aiString(ctx, "gemini_voice", "Aoede"))
++		voice := override(p.GeminiVoice, aiString(ctx, "gemini_voice", "Charon"))
+ 		return dialGeminiSession(ctx, apiKey, model, voice, sysPrompt, ha, cb)
+ 
+ 	case "openai", "":
+diff --git a/stackchan-server/server/internal/service/ai/ws_simulator.go b/stackchan-server/server/internal/service/ai/ws_simulator.go
+index 90352e2..0f62ed5 100644
+--- a/stackchan-server/server/internal/service/ai/ws_simulator.go
++++ b/stackchan-server/server/internal/service/ai/ws_simulator.go
+@@ -26,6 +26,7 @@ import (
+ 	"context"
+ 	"encoding/binary"
+ 	"encoding/json"
++	"fmt"
+ 	"net/http"
+ 	"sync"
+ 	"sync/atomic"
+@@ -50,6 +51,7 @@ type wsSession struct {
+ 	sessionID string
+ 	activity  *conversationActivity
+ 	rt        RealtimeSession
++	ha        *haWSClient
+ 	opusDec   *opus.Decoder // device input decoder (16kHz, reset per utterance)
+ 
+ 	mu               sync.Mutex         // protects opusEnc and isListening
+@@ -119,6 +121,7 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
+ 	s := &wsSession{
+ 		conn:             conn,
+ 		deviceID:         deviceID,
++		ha:               ha,
+ 		sessionID:        uuid.New().String(),
+ 		activity:         newConversationActivity(time.Duration(conversationIdleSeconds(ctx))*time.Second, time.Now()),
+ 		opusDec:          opusDec,
+@@ -154,6 +157,16 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
+ 			g.Log().Infof(ctx, "[WS] device=%s LLM: %q", deviceID, text)
+ 		},
+ 
++		OnEmotion: func(emotion string) {
++			go func() {
++				for i := 0; i < 40 && !s.isPlaybackStarted(); i++ {
++					time.Sleep(50 * time.Millisecond)
++				}
++				g.Log().Infof(ctx, "[WS] device=%s emotion -> %s", deviceID, emotion)
++				_ = s.sendJSON(map[string]any{"type": "llm", "emotion": emotion})
++			}()
++		},
++
+ 		OnAudio: func(pcm []int16) { // encode and enqueue; pacingLoop sends at 60ms
+ 			if !s.activity.responding(time.Now()) {
+ 				return
+@@ -271,11 +284,13 @@ func HandleWS(w http.ResponseWriter, r *http.Request) {
+ 
+ 	go s.pacingLoop(ctx)
+ 	go s.pingLoop(ctx)
++	registerSession(deviceID, s)
+ 	go s.idleLoop(ctx)
+ 	go s.audioStatsLoop(ctx)
+ 	s.run(ctx)
+ 	cancel()
+ 
++	unregisterSession(deviceID, s)
+ 	g.Log().Infof(ctx, "[WS] device=%s session closed", deviceID)
+ 	rt.Close()
+ 	closeHAClient(ha)
+@@ -418,6 +433,8 @@ func (s *wsSession) run(ctx context.Context) {
+ 			s.handleHello(ctx)
+ 		case "listen":
+ 			s.handleListen(ctx, msg)
++		case "desk_arrival":
++			go s.handleDeskArrival(ctx, msg)
+ 		case "abort":
+ 			s.activity.playbackDone(time.Now())
+ 			s.vad.reset()
+@@ -623,8 +640,43 @@ func (s *wsSession) pingLoop(ctx context.Context) {
+ 			s.writeMu.Lock()
+ 			_ = s.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+ 			s.writeMu.Unlock()
++			_ = s.sendJSON(map[string]any{"type": "ping"})
++			if len(s.frameQueue) == 0 {
++				if m := idleMood(); m != "" {
++					_ = s.sendJSON(map[string]any{"type": "llm", "emotion": m})
++				}
++			}
+ 		case <-ctx.Done():
+ 			return
+ 		}
+ 	}
+ }
++
++func (s *wsSession) speakPCM(pcm []int16) error {
++	if len(pcm) == 0 {
++		return fmt.Errorf("empty pcm")
++	}
++	s.drainFrameQueue()
++	enc, err := newOpusStreamEncoder()
++	if err != nil {
++		return fmt.Errorf("opus encoder: %w", err)
++	}
++	// Send tts:start first — the device resets the face to "neutral" on state change.
++	_ = s.sendJSON(map[string]any{"type": "tts", "state": "start"})
++	_ = s.sendJSON(map[string]any{"type": "llm", "emotion": "confident"})
++	frames, err := enc.Encode(pcm)
++	if err != nil {
++		return fmt.Errorf("opus encode: %w", err)
++	}
++	for _, f := range frames {
++		s.frameQueue <- f
++	}
++	for _, f := range enc.Flush() {
++		s.frameQueue <- f
++	}
++	s.frameQueue <- nil
++	s.mu.Lock()
++	s.playbackStarted = true
++	s.mu.Unlock()
++	return nil
++}
