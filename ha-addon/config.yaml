@@ -1,0 +1,43 @@
+name: "Alfred StackChan Server"
+description: "Jarvis-like British-butler voice server for M5Stack StackChan (Gemini Live free tier + Home Assistant + proactive desk arrival)"
+version: "1.0.0"
+slug: "alfred_stackchan"
+init: false
+arch:
+  - aarch64
+  - amd64
+ports:
+  12800/tcp: 12800
+ports_description:
+  12800/tcp: "StackChan OTA, WebSocket (/xiaozhi/ws) & Alfred HTTP API"
+homeassistant_api: true
+options:
+  gemini_api_key: ""
+  ha_mcp_token: ""
+  ha_ws_url: "ws://homeassistant.local:8123/api/websocket"
+  local_host: "192.168.1.50"
+  public_ws_url: ""
+  gemini_model: "gemini-2.5-flash-native-audio-latest"
+  gemini_voice: "Charon"
+  alfred_push_voice: "Charon"
+  timezone: "Europe/London"
+  desk_cooldown_minutes: 15
+  quiet_hours_start: "23:00"
+  quiet_hours_end: "07:00"
+  tavily_api_key: ""
+  system_prompt: ""
+schema:
+  gemini_api_key: password
+  ha_mcp_token: password?
+  ha_ws_url: str
+  local_host: str
+  public_ws_url: str?
+  gemini_model: str
+  gemini_voice: str
+  alfred_push_voice: str
+  timezone: str
+  desk_cooldown_minutes: int(0,1440)
+  quiet_hours_start: str
+  quiet_hours_end: str
+  tavily_api_key: password?
+  system_prompt: str?
