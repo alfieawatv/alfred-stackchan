@@ -1,0 +1,47 @@
+name: Build Alfred StackChan Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      wake_word:
+        description: "ESP-SR WakeNet model (default: wn9_jarvis_tts)"
+        required: false
+        default: "wn9_jarvis_tts"
+      language:
+        description: "UI language code"
+        required: false
+        default: "en-US"
+  push:
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build-firmware.yml"
+
+jobs:
+  build-cores3:
+    name: Build M5Stack CoreS3 (Alfred)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Alfred firmware
+        shell: bash
+        env:
+          LANG_CODE: ${{ github.event.inputs.language || 'en-US' }}
+          WAKE_WORD: ${{ github.event.inputs.wake_word || 'wn9_jarvis_tts' }}
+          WORK: /tmp/xiaozhi-build
+        run: |
+          source "$IDF_PATH/export.sh"
+          bash firmware/build.sh
+
+      - name: Upload compiled firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: alfred-stackchan-cores3-firmware
+          path: |
+            firmware/bin/alfred-stackchan-cores3-merged.bin
+            firmware/bin/alfred-app.bin
+            firmware/bin/alfred-assets.bin
+          if-no-files-found: error

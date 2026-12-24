@@ -1,0 +1,79 @@
+# ==============================================================================
+# Home Assistant Configuration & Automations for Alfred StackChan
+# ==============================================================================
+# 1. Add the rest_command block to your Home Assistant configuration.yaml
+#    (replace 192.168.1.50 with your Raspberry Pi 5's IP address).
+# 2. Add the automations below to automations.yaml (or paste into the UI
+#    Automation Editor -> Edit in YAML) and swap entity_ids for your own.
+
+rest_command:
+  alfred_say:
+    url: "http://192.168.1.50:12800/alfred/say?occasion={{ occasion | urlencode }}"
+    method: GET
+    timeout: 30
+
+  alfred_desk_arrival:
+    url: "http://192.168.1.50:12800/alfred/desk-arrival?source={{ source | default('home_assistant') | urlencode }}"
+    method: GET
+    timeout: 30
+
+  alfred_briefing:
+    url: "http://192.168.1.50:12800/alfred/briefing"
+    method: GET
+    timeout: 45
+
+# Paste the list items below into your Home Assistant automations.yaml:
+automations:
+  - id: alfred_desk_arrival_pc_on
+    alias: "Alfred: Greet Alfie when desk PC turns on"
+    description: "Complements StackChan's built-in camera desk-arrival detection."
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.alfie_pc_online
+        to: "on"
+    actions:
+      - action: rest_command.alfred_desk_arrival
+        data:
+          source: "desk_pc"
+
+  - id: alfred_morning_briefing
+    alias: "Alfred: Weekday morning briefing"
+    triggers:
+      - trigger: time
+        at: "08:30:00"
+    conditions:
+      - condition: time
+        weekday:
+          - mon
+          - tue
+          - wed
+          - thu
+          - fri
+      - condition: state
+        entity_id: person.alfie
+        state: "home"
+    actions:
+      - action: rest_command.alfred_briefing
+
+  - id: alfred_calendar_reminder
+    alias: "Alfred: 15-minute calendar reminder"
+    triggers:
+      - trigger: calendar
+        event: start
+        offset: "-00:15:00"
+        entity_id: calendar.personal
+    actions:
+      - action: rest_command.alfred_say
+        data:
+          occasion: "Upcoming event in 15 minutes: {{ trigger.calendar_event.summary | replace('\\n', ' ') | trim }}"
+
+  - id: alfred_welcome_home
+    alias: "Alfred: Welcome Alfie home"
+    triggers:
+      - trigger: state
+        entity_id: person.alfie
+        to: "home"
+    actions:
+      - action: rest_command.alfred_say
+        data:
+          occasion: "Alfie just arrived home. Welcome him back warmly and offer to adjust the house."

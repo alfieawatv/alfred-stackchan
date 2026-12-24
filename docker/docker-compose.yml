@@ -1,0 +1,12 @@
+services:
+  alfred-stackchan:
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    container_name: alfred-stackchan
+    env_file: .env
+    ports:
+      - "12800:12800"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
