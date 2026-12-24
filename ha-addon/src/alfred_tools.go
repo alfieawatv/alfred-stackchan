@@ -98,6 +98,19 @@ func extraGeminiTools() []map[string]any {
 					},
 				},
 				{
+					"name":        "look_now",
+					"description": "Look through Alfred's own built-in StackChan desk camera right now to identify objects Alfie is holding up, read text/labels, or inspect hand gestures on the desk.",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"question": map[string]any{
+								"type":        "STRING",
+								"description": "What to look for or identify (e.g. 'What object is Alfie holding up?').",
+							},
+						},
+					},
+				},
+				{
 					"name":        "analyze_camera",
 					"description": "Fetch a snapshot from a Home Assistant camera entity and describe what is visible.",
 					"parameters": map[string]any{
@@ -211,7 +224,7 @@ func dailyBriefing(ha *haWSClient, _ map[string]any) (string, error) {
 func composeBriefingText(briefingJSON string) (string, error) {
 	hint := "You are Alfred, Alfie's sharp, warm British-butler desk assistant (Jarvis-like).\n" +
 		"Deliver a concise spoken briefing (maximum 4 short natural sentences) covering time/weather, anything notable at home, and upcoming calendar items.\n" +
-		"Address Alfie directly. No markdown, no bullet points, no filler. Reply ONLY with the spoken words."
+		"Address Alfie naturally as Sir. No markdown, no bullet points, no filler. Reply ONLY with the spoken words."
 	return geminiCompose(hint, briefingJSON)
 }
 

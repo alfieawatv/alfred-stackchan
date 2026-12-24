@@ -17,3 +17,8 @@ Turns your M5Stack StackChan (CoreS3) into **Alfred** — a Jarvis-meets-British
 - GET /alfred/say?occasion=... (also /vinci/say) — Alfred phrases and speaks a contextual remark
 - GET /alfred/briefing — Full spoken daily briefing
 - GET /alfred/health — Connection status & memory count
+
+## v1.1.0 Highlights
+- Addresses you naturally as **Sir** (Jarvis / British butler style).
+- **Hand-wave detection:** Responds proactively when you wave at StackChan (configurable `wave_cooldown_seconds`, default `15`, respects quiet hours).
+- **Live object & gesture vision:** Streams QVGA camera snapshots into Gemini Live during conversation and supports the `look_now` tool.

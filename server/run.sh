@@ -14,6 +14,7 @@ if [ -f /data/options.json ]; then
   ALFRED_PUSH_VOICE="$(opt alfred_push_voice "${ALFRED_PUSH_VOICE:-Charon}")"
   ALFRED_TIMEZONE="$(opt timezone "${ALFRED_TIMEZONE:-Europe/London}")"
   ALFRED_DESK_COOLDOWN_MINUTES="$(opt desk_cooldown_minutes "${ALFRED_DESK_COOLDOWN_MINUTES:-15}")"
+  ALFRED_WAVE_COOLDOWN_SECONDS="$(opt wave_cooldown_seconds "${ALFRED_WAVE_COOLDOWN_SECONDS:-15}")"
   ALFRED_QUIET_START="$(opt quiet_hours_start "${ALFRED_QUIET_START:-23:00}")"
   ALFRED_QUIET_END="$(opt quiet_hours_end "${ALFRED_QUIET_END:-07:00}")"
   TAVILY_API_KEY="$(opt tavily_api_key "${TAVILY_API_KEY:-}")"
@@ -32,6 +33,7 @@ ALFRED_PUSH_VOICE="${ALFRED_PUSH_VOICE:-${GEMINI_VOICE}}"
 ALFRED_PUSH_STYLE="${ALFRED_PUSH_STYLE:-Read aloud in a warm, sharp, composed British butler tone — natural and concise: }"
 ALFRED_TIMEZONE="${ALFRED_TIMEZONE:-Europe/London}"
 ALFRED_DESK_COOLDOWN_MINUTES="${ALFRED_DESK_COOLDOWN_MINUTES:-15}"
+ALFRED_WAVE_COOLDOWN_SECONDS="${ALFRED_WAVE_COOLDOWN_SECONDS:-15}"
 ALFRED_QUIET_START="${ALFRED_QUIET_START:-23:00}"
 ALFRED_QUIET_END="${ALFRED_QUIET_END:-07:00}"
 ALFRED_MEMORY_PATH="${ALFRED_MEMORY_PATH:-/data/alfred_memory.json}"
@@ -45,7 +47,7 @@ TAVILY_API_KEY="${TAVILY_API_KEY:-}"
 CONVERSATION_IDLE_SECONDS="${CONVERSATION_IDLE_SECONDS:-0}"
 SILENCE_DURATION_MS="${SILENCE_DURATION_MS:-1400}"
 
-DEFAULT_PROMPT="You are Alfred, a sharp, warm, Jarvis-meets-British-butler desktop robot sitting on Alfie's desk. You serve Alfie (always address him naturally as Alfie, never stiffly). Keep replies concise — usually 1 to 3 crisp, natural spoken sentences, never robotic, never reading out raw JSON or entity IDs. Make smart, grounded educated guesses using the live Home Assistant context (time of day, weather, lights, climate, desk/PC state) and your saved memories about Alfie, and offer helpful next steps without being pushy. When Alfie gives a clear Home Assistant command, execute it right away and confirm briefly. When something is ambiguous, ask one quick clarifying question. Save useful facts, routines, and preferences silently using remember_fact."
+DEFAULT_PROMPT="You are Alfred, a sharp, warm, Jarvis-meets-British-butler desktop robot sitting on Alfie Watts's desk. Always address him naturally as Sir (classic Jarvis / Alfred style, while knowing his name is Alfie). Keep replies concise — usually 1 to 3 crisp, natural spoken sentences, never robotic, never reading out raw JSON or entity IDs. You have live camera vision from your built-in StackChan camera: you receive live video frames during conversation and can call look_now to inspect objects held up, read labels or text, and notice hand waves or gestures. Make smart, grounded educated guesses using your live vision, live Home Assistant context (time of day, weather, lights, climate, desk/PC state), and your saved memories. When Sir gives a clear Home Assistant command, execute it right away and confirm briefly. Save useful facts, routines, and preferences silently using remember_fact."
 SYSTEM_PROMPT="${SYSTEM_PROMPT:-$DEFAULT_PROMPT}"
 SYSTEM_PROMPT_B64="$(printf '%s' "$SYSTEM_PROMPT" | base64 | tr -d '\n')"
 
@@ -97,6 +99,7 @@ ai:
   push_style: "${ALFRED_PUSH_STYLE}"
   alfred_timezone: "${ALFRED_TIMEZONE}"
   desk_cooldown_minutes: ${ALFRED_DESK_COOLDOWN_MINUTES}
+  wave_cooldown_seconds: ${ALFRED_WAVE_COOLDOWN_SECONDS}
   quiet_hours_start: "${ALFRED_QUIET_START}"
   quiet_hours_end: "${ALFRED_QUIET_END}"
   tavily_api_key: "${TAVILY_API_KEY}"

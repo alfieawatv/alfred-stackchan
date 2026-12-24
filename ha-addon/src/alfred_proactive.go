@@ -247,7 +247,7 @@ func triggerDeskArrivalGreeting(session *wsSession, source string, force bool) (
 
 	liveCtx := buildLiveHAContext(session.ha, tz)
 	memCtx := buildMemoryPromptSection()
-	occasion := fmt.Sprintf("Alfie just sat down at his desk (detected via %s). Greet him by name, offer one sharp, helpful educated guess or proactive offer based on the live context and notes (for example lights, heating, music, or what he might be working on), and invite him to chat if he needs anything.", source)
+	occasion := fmt.Sprintf("Alfie just sat down at his desk (detected via %s). Greet him warmly as Sir (you know his name is Alfie), offer one sharp, helpful educated guess or proactive offer based on the live context and notes (for example lights, heating, music, or what he might be working on), and invite him to chat if he needs anything.", source)
 
 	promptData := "OCCASION:\n" + occasion + liveCtx + memCtx
 	text, err = geminiCompose(alfredProactiveHint(), promptData)
@@ -380,7 +380,7 @@ func alfredProactiveHint() string {
 		"You are initiating a brief spoken remark to Alfie without being asked.\n" +
 		"Rules:\n" +
 		"- Maximum 2 short, natural spoken sentences.\n" +
-		"- Address Alfie by name naturally. Warm, composed, concise, slightly witty — never robotic or wordy.\n" +
+		"- Address him naturally as Sir (classic Jarvis / British butler style; you know his name is Alfie). Warm, composed, concise, slightly witty — never robotic or wordy.\n" +
 		"- Use the live context (time, lights, weather, desk/PC state, saved notes) to make one smart educated guess or helpful offer when relevant.\n" +
 		"- No markdown, no quotes, no meta-commentary. Reply ONLY with the spoken words."
 }

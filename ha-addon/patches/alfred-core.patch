@@ -36,7 +36,7 @@ index e143bde..91cec87 100644
  			boot.InitCron()
  
 diff --git a/stackchan-server/server/internal/service/ai/gemini_client.go b/stackchan-server/server/internal/service/ai/gemini_client.go
-index eee7797..d0e845f 100644
+index eee7797..7d23176 100644
 --- a/stackchan-server/server/internal/service/ai/gemini_client.go
 +++ b/stackchan-server/server/internal/service/ai/gemini_client.go
 @@ -103,6 +103,11 @@ func dialGeminiSession(
@@ -59,7 +59,29 @@ index eee7797..d0e845f 100644
  			if enableSearch {
  				// googleSearch grounding is incompatible with functionDeclarations
  				// in Gemini Live — using both causes 1011 after tool calls.
-@@ -355,7 +361,15 @@ func (s *geminiSession) handleServerContent(sc map[string]any) {
+@@ -202,6 +208,21 @@ func (s *geminiSession) AppendAudio(pcm []int16) error {
+ // end-of-speech detection. activityEnd is only for manual VAD mode
+ // (when automaticActivityDetection is disabled), sending it with auto
+ // VAD enabled causes 1011 internal errors mid-conversation.
++// SendImage streams a live camera JPEG frame into the active Gemini Live session.
++func (s *geminiSession) SendImage(mimeType, base64Data string) error {
++	if mimeType == "" {
++		mimeType = "image/jpeg"
++	}
++	return s.send(map[string]any{
++		"realtimeInput": map[string]any{
++			"mediaChunks": []map[string]any{{
++				"mimeType": mimeType,
++				"data":     base64Data,
++			}},
++		},
++	})
++}
++
+ func (s *geminiSession) CommitAudio() error { return nil }
+ 
+ // CancelResponse is a no-op for Gemini Live.
+@@ -355,7 +376,15 @@ func (s *geminiSession) handleServerContent(sc map[string]any) {
  	}
  	if ot, ok := geminiField(sc, "output_transcription", "outputTranscription").(map[string]any); ok {
  		if text, _ := ot["text"].(string); text != "" {
@@ -75,7 +97,7 @@ index eee7797..d0e845f 100644
  		}
  	}
  
-@@ -406,7 +420,33 @@ func (s *geminiSession) handleToolCall(tc map[string]any) {
+@@ -406,7 +435,35 @@ func (s *geminiSession) handleToolCall(tc map[string]any) {
  		args := stripArgKeyQuotes(raw)
  		g.Log().Infof(s.logCtx, "[GM] tool=%s args=%v", name, args)
  
@@ -100,6 +122,8 @@ index eee7797..d0e845f 100644
 +			result, dispErr = getCalendarEvents(s.ha, args)
 +		case "daily_briefing":
 +			result, dispErr = dailyBriefing(s.ha, args)
++		case "look_now":
++			result, dispErr = lookNowTool(args)
 +		case "analyze_camera":
 +			result, dispErr = analyzeCamera(args)
 +		case "web_search":
@@ -111,10 +135,23 @@ index eee7797..d0e845f 100644
  			result = "error: " + dispErr.Error()
  		}
 diff --git a/stackchan-server/server/internal/service/ai/provider.go b/stackchan-server/server/internal/service/ai/provider.go
-index 1ddbd06..c0b0b44 100644
+index 1ddbd06..3e3f7a4 100644
 --- a/stackchan-server/server/internal/service/ai/provider.go
 +++ b/stackchan-server/server/internal/service/ai/provider.go
-@@ -141,7 +141,8 @@ type RealtimeCallbacks struct {
+@@ -132,6 +132,12 @@ type AsyncDeliveryAware interface {
+ 	SetDeliveryReady(bool)
+ }
+ 
++// VisionAware is implemented by multimodal realtime providers (e.g. Gemini Live)
++// that accept live camera JPEG frames mid-session.
++type VisionAware interface {
++	SendImage(mimeType, base64Data string) error
++}
++
+ // RealtimeCallbacks bundles the events ws_simulator wants from the provider.
+ // All callbacks are invoked from the provider's read goroutine — keep them
+ // quick and lock-free where possible.
+@@ -141,7 +147,8 @@ type RealtimeCallbacks struct {
  	OnAudio func([]int16) // 24kHz PCM chunk to play back to the device
  	OnStart func()        // model began speaking
  	OnStop  func()        // model finished speaking
@@ -124,7 +161,7 @@ index 1ddbd06..c0b0b44 100644
  }
  
  // dialProvider selects the configured backend and opens a
-@@ -161,6 +162,15 @@ func dialProvider(
+@@ -161,6 +168,15 @@ func dialProvider(
  	} else {
  		g.Log().Warning(ctx, "[HISTORY] could not load conversation context; continuing without history")
  	}
@@ -140,7 +177,7 @@ index 1ddbd06..c0b0b44 100644
  
  	switch provider {
  	case "openai_compatible", "tokenhub", "openrouter":
-@@ -172,7 +182,7 @@ func dialProvider(
+@@ -172,7 +188,7 @@ func dialProvider(
  			return nil, fmt.Errorf("ai.gemini_api_key is required when provider=gemini")
  		}
  		model := override(p.GeminiModel, aiString(ctx, "gemini_model", "gemini-2.5-flash-preview-native-audio-dialog"))
@@ -150,7 +187,7 @@ index 1ddbd06..c0b0b44 100644
  
  	case "openai", "":
 diff --git a/stackchan-server/server/internal/service/ai/ws_simulator.go b/stackchan-server/server/internal/service/ai/ws_simulator.go
-index 90352e2..0f62ed5 100644
+index 90352e2..3e4be03 100644
 --- a/stackchan-server/server/internal/service/ai/ws_simulator.go
 +++ b/stackchan-server/server/internal/service/ai/ws_simulator.go
 @@ -26,6 +26,7 @@ import (
@@ -208,16 +245,20 @@ index 90352e2..0f62ed5 100644
  	g.Log().Infof(ctx, "[WS] device=%s session closed", deviceID)
  	rt.Close()
  	closeHAClient(ha)
-@@ -418,6 +433,8 @@ func (s *wsSession) run(ctx context.Context) {
+@@ -418,6 +433,12 @@ func (s *wsSession) run(ctx context.Context) {
  			s.handleHello(ctx)
  		case "listen":
  			s.handleListen(ctx, msg)
 +		case "desk_arrival":
 +			go s.handleDeskArrival(ctx, msg)
++		case "vision_frame":
++			s.handleVisionFrame(ctx, msg)
++		case "hand_wave":
++			go s.handleHandWave(ctx, msg)
  		case "abort":
  			s.activity.playbackDone(time.Now())
  			s.vad.reset()
-@@ -623,8 +640,43 @@ func (s *wsSession) pingLoop(ctx context.Context) {
+@@ -623,8 +644,43 @@ func (s *wsSession) pingLoop(ctx context.Context) {
  			s.writeMu.Lock()
  			_ = s.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
  			s.writeMu.Unlock()

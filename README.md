@@ -6,7 +6,9 @@ A complete, **$0/month** (Google Gemini Live free tier) upgrade kit that turns y
 - **Proactive desk-arrival conversations:** Detects when you sit down at your desk (via StackChan's built-in camera OR a Home Assistant PC/desk sensor) and greets you by name with a context-aware educated guess — with a configurable **15-minute cooldown** and **23:00–07:00 quiet hours**.
 - **Full Home Assistant control + live context:** Reads your live HA states (time of day, weather, lights, climate, media, desk/PC sensors) so Alfred makes genuinely smart suggestions and controls any device on command.
 - **Persistent memory:** Remembers your routines, preferences, and notes across conversations in `data/alfred_memory.json` (`remember_fact`, `forget_fact`, `list_memories`).
-- **Warm, sharp British-butler persona:** Powered by Google's **Gemini Live API** (`Charon` voice, $0 free tier, no credit card needed).
+- **Hand-wave & gesture detection:** Wave at StackChan's camera (no wake word needed) — Alfred glances over and replies warmly ("Yes, Sir?").
+- **Real-time object & gesture vision:** Streams low-bandwidth QVGA snapshots during conversation (and on demand via `look_now`) directly into Gemini Live so Alfred can identify objects you hold up and read labels.
+- **Warm, sharp British-butler persona ("Sir"):** Powered by Google's **Gemini Live API** (`Charon` voice, $0 free tier, no credit card needed) — addresses you naturally as **Sir**.
 
 ---
 
@@ -25,7 +27,7 @@ Plug your StackChan into your computer via USB-C. Before flashing anything, save
 
 ```bash
 pip install esptool
-esptool --chip esp32s3 --baud 460800 read_flash 0x0 0x1000000 factory-backup-16mb.bin
+esptool --chip esp32s3 --baud 460800 read-flash 0x0 0x1000000 factory-backup-16mb.bin
 ```
 
 *(Our `flash.sh` and `flash.bat` scripts automatically run this backup for you on first run!)*

@@ -46,7 +46,7 @@ if [ "$RESTORE" -eq 1 ]; then
     exit 1
   fi
   echo "Restoring factory firmware from $BACKUP..."
-  $ESPTOOL --chip esp32s3 "${PORT_ARGS[@]}" --baud 460800 write_flash 0x0 "$BACKUP"
+  $ESPTOOL --chip esp32s3 ${PORT_ARGS[@]+"${PORT_ARGS[@]}"} --baud 460800 write-flash 0x0 "$BACKUP"
   echo "Factory firmware restored!"
   exit 0
 fi
@@ -59,14 +59,14 @@ fi
 
 if [ "$SKIP_BACKUP" -eq 0 ] && [ ! -f "$BACKUP" ]; then
   echo "=== Step 0: Backing up factory 16MB flash to $BACKUP (takes ~3 min) ==="
-  $ESPTOOL --chip esp32s3 "${PORT_ARGS[@]}" --baud 460800 read_flash 0x0 0x1000000 "$BACKUP"
+  $ESPTOOL --chip esp32s3 ${PORT_ARGS[@]+"${PORT_ARGS[@]}"} --baud 460800 read-flash 0x0 0x1000000 "$BACKUP"
   echo "Backup saved to $BACKUP"
 else
   echo "Skipping backup (already exists or --skip-backup passed)."
 fi
 
 echo "=== Step 1: Flashing Alfred StackChan firmware (12MB merged image at 0x0) ==="
-$ESPTOOL --chip esp32s3 "${PORT_ARGS[@]}" --baud 460800 write_flash --flash_mode dio --flash_freq 80m --flash_size 16MB 0x0 "$BIN"
+$ESPTOOL --chip esp32s3 ${PORT_ARGS[@]+"${PORT_ARGS[@]}"} --baud 460800 write-flash --flash-mode dio --flash-freq 80m --flash-size 16MB 0x0 "$BIN"
 
 echo ""
 echo "Done! Unplug/replug or press Reset on your StackChan."

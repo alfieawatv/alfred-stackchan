@@ -1,6 +1,6 @@
 name: "Alfred StackChan Server"
 description: "Jarvis-like British-butler voice server for M5Stack StackChan (Gemini Live free tier + Home Assistant + proactive desk arrival)"
-version: "1.0.0"
+version: "1.1.0"
 slug: "alfred_stackchan"
 init: false
 arch:
@@ -22,6 +22,7 @@ options:
   alfred_push_voice: "Charon"
   timezone: "Europe/London"
   desk_cooldown_minutes: 15
+  wave_cooldown_seconds: 15
   quiet_hours_start: "23:00"
   quiet_hours_end: "07:00"
   tavily_api_key: ""
@@ -37,6 +38,7 @@ schema:
   alfred_push_voice: str
   timezone: str
   desk_cooldown_minutes: int(0,1440)
+  wave_cooldown_seconds: int(0,300)
   quiet_hours_start: str
   quiet_hours_end: str
   tavily_api_key: password?

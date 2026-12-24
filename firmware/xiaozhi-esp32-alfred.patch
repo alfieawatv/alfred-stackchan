@@ -20,7 +20,7 @@ index ab6c8a7..f1e9139 100644
                      )
  
 diff --git a/main/application.cc b/main/application.cc
-index 31de205..0d2c049 100644
+index 31de205..b5ae1e2 100644
 --- a/main/application.cc
 +++ b/main/application.cc
 @@ -187,6 +187,16 @@ void Application::Run() {
@@ -101,15 +101,19 @@ index 31de205..0d2c049 100644
          });
      });
  
-@@ -672,6 +717,7 @@ void Application::InitializeProtocol() {
+@@ -672,8 +717,11 @@ void Application::InitializeProtocol() {
              if (cJSON_IsString(emotion)) {
                  Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
                      display->SetEmotion(emotion_str.c_str());
 +                    Board::GetInstance().OnEmotion(emotion_str.c_str());
                  });
              }
++        } else if (strcmp(type->valuestring, "vision_request") == 0) {
++            Board::GetInstance().RequestVisionFrame();
          } else if (strcmp(type->valuestring, "mcp") == 0) {
-@@ -830,7 +876,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
+             auto payload = cJSON_GetObjectItem(root, "payload");
+             if (cJSON_IsObject(payload)) {
+@@ -830,7 +878,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
      board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
  
      if (!protocol_->IsAudioChannelOpened()) {
@@ -118,7 +122,7 @@ index 31de205..0d2c049 100644
              // Return to idle so the device is not stuck in the connecting
              // state (not every failure path reports a network error)
              SetDeviceState(kDeviceStateIdle);
-@@ -966,7 +1012,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+@@ -966,7 +1014,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
      board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
  
      if (!protocol_->IsAudioChannelOpened()) {
@@ -127,7 +131,7 @@ index 31de205..0d2c049 100644
              // Return to idle so the device is not stuck in the connecting
              // state (not every failure path reports a network error), and
              // wake word detection is re-enabled by the idle state handler.
-@@ -1372,3 +1418,13 @@ void Application::ResetProtocol() {
+@@ -1372,3 +1420,38 @@ void Application::ResetProtocol() {
          protocol_.reset();
      });
  }
@@ -141,19 +145,47 @@ index 31de205..0d2c049 100644
 +        protocol_->SendDeskArrival(face_count, score);
 +    });
 +}
++
++bool Application::IsConversationActive() const {
++    auto st = GetDeviceState();
++    return st == kDeviceStateListening || st == kDeviceStateSpeaking;
++}
++
++void Application::NotifyHandWave(const std::string& side, float intensity) {
++    Schedule([this, side, intensity]() {
++        if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
++            return;
++        }
++        ESP_LOGI(TAG, "Alfred hand wave (%s, intensity=%.2f), notifying server", side.c_str(), intensity);
++        protocol_->SendHandWave(side.c_str(), intensity);
++    });
++}
++
++void Application::SendVisionFrame(std::shared_ptr<std::string> b64_jpeg) {
++    if (!b64_jpeg || b64_jpeg->empty()) return;
++    Schedule([this, b64_jpeg]() {
++        if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
++            return;
++        }
++        protocol_->SendVisionFrame(*b64_jpeg);
++    });
++}
 diff --git a/main/application.h b/main/application.h
-index f2b9a00..07e2658 100644
+index f2b9a00..036d64e 100644
 --- a/main/application.h
 +++ b/main/application.h
-@@ -87,6 +87,7 @@ public:
+@@ -87,6 +87,10 @@ public:
       */
      void Alert(const char* status, const char* message, const char* emotion = "", const std::string_view& sound = "");
      void DismissAlert();
 +    void NotifyDeskArrival(int face_count, float score);
++    void NotifyHandWave(const std::string& side, float intensity);
++    void SendVisionFrame(std::shared_ptr<std::string> b64_jpeg);
++    bool IsConversationActive() const;
  
      void AbortSpeaking(AbortReason reason);
  
-@@ -152,6 +153,11 @@ private:
+@@ -152,6 +156,11 @@ private:
      bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
      bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
      int clock_ticks_ = 0;
@@ -210,15 +242,16 @@ index 3823d10..b13b032 100644
          ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
                   heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
 diff --git a/main/boards/common/board.h b/main/boards/common/board.h
-index 19d3f2f..40a1953 100644
+index 19d3f2f..070b675 100644
 --- a/main/boards/common/board.h
 +++ b/main/boards/common/board.h
-@@ -82,6 +82,8 @@ public:
+@@ -82,6 +82,9 @@ public:
      virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;
      virtual std::string GetBoardJson() = 0;
      virtual std::string GetDeviceStatusJson() = 0;
 +    virtual void OnEmotion(const char* emotion) { (void)emotion; }  // vinci: head gestures
 +    virtual void PauseVision(int ms) { (void)ms; }  // vinci: see application.cc
++    virtual void RequestVisionFrame() {}            // alfred: on-demand snapshot
  };
  
  #define DECLARE_BOARD(BOARD_CLASS_NAME) \
@@ -314,18 +347,16 @@ index 0180483..230e7d6 100644
 \ No newline at end of file
 diff --git a/main/boards/m5stack/core-s3/face_tracker.h b/main/boards/m5stack/core-s3/face_tracker.h
 new file mode 100755
-index 0000000..202448b
+index 0000000..6e0ccef
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/face_tracker.h
-@@ -0,0 +1,150 @@
-+// vinci: find the nearest face in the camera and hand it to HeadMotion.
+@@ -0,0 +1,287 @@
++// alfred: face tracking + lightweight hand-wave detection + PSRAM-safe vision snapshots.
 +//
 +// esp-dl's MSR+MNP face detector (espressif/human_face_detect, model in flash
-+// rodata). The camera streams YUV422 320x240; we convert to RGB888 ourselves
-+// since that is the detector's well-trodden input.
-+//
-+// ponytail: fixed ~5 fps, largest box wins. Add identity (face recognition)
-+// only if "look at the owner, not at visitors" ever matters.
++// rodata). The camera streams YUV422 320x240; we convert to RGB888 in PSRAM.
++// Motion/wave detection uses a tiny 16x12 luma grid (192 bytes) so internal
++// SRAM usage stays flat. Vision snapshots encode to QVGA JPEG and base64 in PSRAM.
 +#pragma once
 +
 +#include <esp_heap_caps.h>
@@ -336,12 +367,18 @@ index 0000000..202448b
 +
 +#include <algorithm>
 +#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <string>
 +
 +#include "application.h"
 +#include "board.h"
 +#include "esp_video.h"
 +#include "head_motion.h"
 +#include "human_face_detect.hpp"
++#include "jpg/image_to_jpeg.h"
 +
 +class FaceTracker {
 +public:
@@ -355,22 +392,33 @@ index 0000000..202448b
 +    }
 +
 +    // The esp-dl TIE728 kernels crashed (IllegalInstruction, Core 1) while the
-+    // server channel was connecting; the crash rate tracked the reconnect
-+    // rate. No upstream fix known, so detection simply sits out
-+    // every connect / disconnect.
++    // server channel was connecting; detection sits out every connect / disconnect.
 +    void Pause(int ms) { pause_until_ = esp_timer_get_time() / 1000 + ms; }
++
++    // Request an immediate vision frame on the next camera tick (used by server vision_request or hand_wave).
++    void RequestVisionFrame() { vision_requested_.store(true); }
 +
 +private:
 +    static constexpr const char* kTag = "FaceTracker";
++    static constexpr int kGridW = 16;
++    static constexpr int kGridH = 12;
++    static constexpr int kGridN = kGridW * kGridH;  // 192 bytes!
++
 +    EspVideo* cam_ = nullptr;
 +    HeadMotion* head_ = nullptr;
 +    uint8_t* rgb_ = nullptr;
 +    int w_ = 0, h_ = 0;
 +    std::atomic<int64_t> pause_until_{0};
++    std::atomic<bool> vision_requested_{false};
++
++    uint8_t prev_grid_[kGridN] = {};
++    uint8_t cur_grid_[kGridN] = {};
++    bool has_prev_grid_ = false;
++    int64_t motion_times_[4] = {};
++    int motion_count_ = 0;
 +
 +    static uint8_t Clip(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
 +
-+    // Packed 4:2:2 -> RGB888. y0/y1/u/v are byte offsets inside a 4-byte pair.
 +    void Convert(const uint8_t* src, int w, int h, uint32_t fmt) {
 +        int y0 = 0, u = 1, y1 = 2, v = 3;                    // YUYV
 +        if (fmt == V4L2_PIX_FMT_UYVY) { u = 0; y0 = 1; v = 2; y1 = 3; }
@@ -384,15 +432,118 @@ index 0000000..202448b
 +        }
 +    }
 +
++    void ComputeLumaGrid() {
++        const int cell_w = w_ / kGridW;
++        const int cell_h = h_ / kGridH;
++        for (int gy = 0; gy < kGridH; gy++) {
++            const int sy = gy * cell_h + cell_h / 2;
++            const uint8_t* row = rgb_ + (sy * w_) * 3;
++            for (int gx = 0; gx < kGridW; gx++) {
++                const int sx = gx * cell_w + cell_w / 2;
++                const uint8_t* px = row + sx * 3;
++                cur_grid_[gy * kGridW + gx] = (uint8_t)((px[0] * 77 + px[1] * 150 + px[2] * 29) >> 8);
++            }
++        }
++    }
++
++    // Lightweight localized hand-wave / motion detector (192-byte luma grid).
++    // Ignores camera slew and whole-frame lighting flicker.
++    bool DetectHandWave(int64_t now_ms, int64_t& last_wave_ms, const char*& out_side, float& out_intensity) {
++        ComputeLumaGrid();
++        if (!has_prev_grid_ || head_->IsMoving()) {
++            std::memcpy(prev_grid_, cur_grid_, kGridN);
++            has_prev_grid_ = true;
++            motion_count_ = 0;
++            return false;
++        }
++
++        int active = 0;
++        int col_sum = 0;
++        for (int gy = 0; gy < kGridH; gy++) {
++            for (int gx = 0; gx < kGridW; gx++) {
++                int idx = gy * kGridW + gx;
++                int diff = std::abs((int)cur_grid_[idx] - (int)prev_grid_[idx]);
++                if (diff > 22) {
++                    active++;
++                    col_sum += gx;
++                }
++            }
++        }
++        std::memcpy(prev_grid_, cur_grid_, kGridN);
++
++        // Localized motion: >= 8 cells (~4%) and <= 115 cells (~60%, rejects lighting flicker)
++        if (active < 8 || active > 115) {
++            return false;
++        }
++
++        // Track recent active motion frames within a 1.2s window
++        int kept = 0;
++        for (int i = 0; i < motion_count_; i++) {
++            if (now_ms - motion_times_[i] <= 1200) {
++                motion_times_[kept++] = motion_times_[i];
++            }
++        }
++        if (kept < 4) {
++            motion_times_[kept++] = now_ms;
++        }
++        motion_count_ = kept;
++
++        if (motion_count_ >= 3 && (now_ms - last_wave_ms) >= 6000) {
++            last_wave_ms = now_ms;
++            motion_count_ = 0;
++            float avg_col = (float)col_sum / (float)active;
++            if (avg_col < 5.5f) out_side = "left";
++            else if (avg_col > 10.5f) out_side = "right";
++            else out_side = "center";
++            out_intensity = std::min(1.0f, (float)active / 45.0f);
++            return true;
++        }
++        return false;
++    }
++
++    // Encode current PSRAM rgb_ frame to low-medium quality QVGA JPEG + base64 in PSRAM
++    // so internal SRAM stays untouched.
++    void SendSnapshot() {
++        if (!rgb_ || w_ <= 0 || h_ <= 0) return;
++        uint8_t* jpg_buf = nullptr;
++        size_t jpg_len = 0;
++        if (!image_to_jpeg(rgb_, (size_t)w_ * h_ * 3, (uint16_t)w_, (uint16_t)h_,
++                           V4L2_PIX_FMT_RGB24, 32, &jpg_buf, &jpg_len) ||
++            !jpg_buf || jpg_len == 0) {
++            if (jpg_buf) free(jpg_buf);
++            return;
++        }
++        // Cap sanity at 24 KB to avoid saturating Wi-Fi / WebSocket buffers
++        if (jpg_len > 24576) {
++            free(jpg_buf);
++            return;
++        }
++
++        static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++        size_t b64_len = ((jpg_len + 2) / 3) * 4;
++        auto b64 = std::make_shared<std::string>();
++        b64->resize(b64_len);
++        char* out = b64->data();
++        size_t j = 0;
++        for (size_t i = 0; i < jpg_len; i += 3) {
++            uint32_t v = ((uint32_t)jpg_buf[i]) << 16;
++            if (i + 1 < jpg_len) v |= ((uint32_t)jpg_buf[i + 1]) << 8;
++            if (i + 2 < jpg_len) v |= (uint32_t)jpg_buf[i + 2];
++            out[j++] = kB64[(v >> 18) & 0x3F];
++            out[j++] = kB64[(v >> 12) & 0x3F];
++            out[j++] = (i + 1 < jpg_len) ? kB64[(v >> 6) & 0x3F] : '=';
++            out[j++] = (i + 2 < jpg_len) ? kB64[v & 0x3F] : '=';
++        }
++        free(jpg_buf);
++
++        Application::GetInstance().SendVisionFrame(std::move(b64));
++    }
++
 +    void Loop() {
 +        vTaskDelay(pdMS_TO_TICKS(5000));  // let audio/network come up first
-+        // Logged here, 5 s in, so the USB console has re-attached after a reset.
 +        ESP_LOGW(kTag, "last reset reason: %d (1=poweron 3=sw 4=panic 5/6/7=wdt 9=brownout)",
 +                 (int)esp_reset_reason());
 +        HumanFaceDetect detector;
-+        // The camera looks up at the user from desk height; at the default
-+        // 0.5 the first stage (MSR) caught ~7% of frames, at 0.25/0.3 ~81%
-+        // (A/B on the device), with final scores still ~0.9-1.0.
 +        detector.set_score_thr(0.25f, 0);
 +        detector.set_score_thr(0.3f, 1);
 +        bool warned = false;
@@ -400,16 +551,18 @@ index 0000000..202448b
 +        int64_t last_rr_log = 0;
 +        int64_t last_face_ms = 0;
 +        int64_t last_arrival_ms = 0;
++        int64_t last_wave_ms = 0;
++        int64_t last_vision_ms = 0;
 +        int consecutive_faces = 0;
 +        bool was_absent = true;
 +        while (true) {
 +            vTaskDelay(pdMS_TO_TICKS(150));
 +            if (esp_timer_get_time() / 1000 < pause_until_) {
-+                head_->KeepGaze();  // hold the current look instead of searching
++                head_->KeepGaze();
 +                continue;
 +            }
 +            int64_t tick = esp_timer_get_time() / 1000;
-+            if (tick - last_rr_log > 30000) {  // repeat: a late-attaching console still sees it
++            if (tick - last_rr_log > 30000) {
 +                int level = 0;
 +                bool charging = false, discharging = false;
 +                Board::GetInstance().GetBatteryLevel(level, charging, discharging);
@@ -433,9 +586,30 @@ index 0000000..202448b
 +            });
 +            if (!ok || !rgb_ || warned) continue;
 +
++            int64_t now_ms = esp_timer_get_time() / 1000;
++
++            // 1. Lightweight hand-wave / movement detection
++            const char* wave_side = "center";
++            float wave_intensity = 0.0f;
++            if (DetectHandWave(now_ms, last_wave_ms, wave_side, wave_intensity)) {
++                head_->GlanceToward(wave_side);
++                Application::GetInstance().NotifyHandWave(wave_side, wave_intensity);
++                vision_requested_.store(true);
++            }
++
++            // 2. Live vision snapshot (on-demand OR every 2.5s while conversation is active)
++            bool want_vision = vision_requested_.exchange(false);
++            if (!want_vision && Application::GetInstance().IsConversationActive() && (now_ms - last_vision_ms) >= 2500) {
++                want_vision = true;
++            }
++            if (want_vision) {
++                SendSnapshot();
++                last_vision_ms = now_ms;
++            }
++
++            // 3. Real-time face tracking + desk-arrival detection
 +            dl::image::img_t img = {rgb_, (uint16_t)w_, (uint16_t)h_, dl::image::DL_IMAGE_PIX_TYPE_RGB888};
 +            auto& faces = detector.run(img);
-+            int64_t now_ms = esp_timer_get_time() / 1000;
 +            if (faces.empty()) {
 +                consecutive_faces = 0;
 +                if (last_face_ms > 0 && (now_ms - last_face_ms) >= 30000) {
@@ -452,28 +626,24 @@ index 0000000..202448b
 +            float dx = (best->box[0] + best->box[2]) / (float)w_ - 1.0f;
 +            float dy = (best->box[1] + best->box[3]) / (float)h_ - 1.0f;
 +            head_->SeeFace(dx, dy);
-+            // Alfred desk-arrival hook: require 5 consecutive frames (~1 s) of face
-+            // presence after >= 30 s absence so walking past doesn't trigger.
-+            // The Pi 5 server enforces the full cooldown (default 15 min) + quiet hours.
 +            if (was_absent && consecutive_faces >= 5 && (now_ms - last_arrival_ms) >= 30000) {
 +                was_absent = false;
 +                last_arrival_ms = now_ms;
 +                Application::GetInstance().NotifyDeskArrival((int)faces.size(), best->score);
 +            }
-+            int64_t now = esp_timer_get_time() / 1000;
-+            if (now - last_log > 5000) {  // enough to calibrate signs, not spam
++            if (now_ms - last_log > 5000) {
 +                ESP_LOGI(kTag, "face dx=%.2f dy=%.2f score=%.2f yaw=%.1f pitch=%.1f", dx, dy, best->score, head_->Yaw(), head_->Pitch());
-+                last_log = now;
++                last_log = now_ms;
 +            }
 +        }
 +    }
 +};
 diff --git a/main/boards/m5stack/core-s3/head_motion.h b/main/boards/m5stack/core-s3/head_motion.h
 new file mode 100755
-index 0000000..c69e61f
+index 0000000..c8f8402
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/head_motion.h
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,318 @@
 +// vinci: calm head motion for the StackChan servos.
 +//
 +// Hardware (from m5stack/StackChan-BSP): two Feetech SCS0009 on UART1, 1 Mbaud,
@@ -597,6 +767,25 @@ index 0000000..c69e61f
 +
 +    float Yaw() const { return pos_[0]; }
 +    float Pitch() const { return pos_[1]; }
++
++    // True while servos are actively slewing (used by FaceTracker to ignore self-motion).
++    bool IsMoving() const {
++        return std::fabs(vel_[0]) > 4.0f || std::fabs(vel_[1]) > 4.0f;
++    }
++
++    // Gently glance toward a hand wave when not locked onto a face.
++    void GlanceToward(const char* side) {
++        if (!side) return;
++        std::lock_guard<std::mutex> lock(mu_);
++        if (NowMs() - face_ms_ < 2000) return;
++        float delta = 0.0f;
++        if (std::strcmp(side, "left") == 0) delta = 18.0f * kTrackSignX;
++        else if (std::strcmp(side, "right") == 0) delta = -18.0f * kTrackSignX;
++        if (delta == 0.0f) return;
++        float target_yaw = std::clamp(pos_[0] + delta, -kYawMax, kYawMax);
++        gesture_ = {{target_yaw, std::max(pos_[1], 42.0f), 1800}};
++        arrived_ms_ = -1;
++    }
 +
 +private:
 +    struct Key { float yaw, pitch; int hold_ms; };
@@ -774,7 +963,7 @@ index 0000000..c69e61f
 +    }
 +};
 diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
-index 83d1259..997106a 100644
+index 83d1259..61e9d4c 100644
 --- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
 +++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
 @@ -6,6 +6,8 @@
@@ -813,12 +1002,13 @@ index 83d1259..997106a 100644
      }
  
      virtual AudioCodec* GetAudioCodec() override {
-@@ -386,6 +392,9 @@ public:
+@@ -386,6 +392,10 @@ public:
          WifiBoard::SetPowerSaveLevel(level);
      }
  
 +    virtual void OnEmotion(const char* emotion) override { head_.OnEmotion(emotion); }
 +    virtual void PauseVision(int ms) override { face_.Pause(ms); }
++    virtual void RequestVisionFrame() override { face_.RequestVisionFrame(); }
 +
      virtual Backlight *GetBacklight() override {
          static CustomBacklight backlight(pmic_);
@@ -860,10 +1050,10 @@ index 2473f56..35b81a0 100644
    espressif/esp_lcd_co5300: ^2.1.0
    espressif/esp_lcd_ili9341: ^2.1.0
 diff --git a/main/protocols/protocol.cc b/main/protocols/protocol.cc
-index ac591b5..8e972c2 100644
+index ac591b5..6878c59 100644
 --- a/main/protocols/protocol.cc
 +++ b/main/protocols/protocol.cc
-@@ -105,6 +105,14 @@ void Protocol::SendMcpMessage(const std::string& payload) {
+@@ -105,6 +105,33 @@ void Protocol::SendMcpMessage(const std::string& payload) {
      SendText(message);
  }
  
@@ -875,18 +1065,39 @@ index ac591b5..8e972c2 100644
 +    SendText(buf);
 +}
 +
++void Protocol::SendHandWave(const char* side, float intensity) {
++    char buf[160];
++    snprintf(buf, sizeof(buf),
++             "{\"session_id\":\"%s\",\"type\":\"hand_wave\",\"side\":\"%s\",\"intensity\":%.2f}",
++             session_id_.c_str(), side ? side : "center", intensity);
++    SendText(buf);
++}
++
++void Protocol::SendVisionFrame(const std::string& b64_jpeg) {
++    std::string msg;
++    msg.reserve(b64_jpeg.size() + 128);
++    msg += "{\"session_id\":\"";
++    msg += session_id_;
++    msg += "\",\"type\":\"vision_frame\",\"mime\":\"image/jpeg\",\"data\":\"";
++    msg += b64_jpeg;
++    msg += "\"}";
++    SendText(msg);
++}
++
  bool Protocol::IsTimeout() const {
      const int kTimeoutSeconds = 120;
      auto now = std::chrono::steady_clock::now();
 diff --git a/main/protocols/protocol.h b/main/protocols/protocol.h
-index cfa0dd2..d0901ce 100644
+index cfa0dd2..68712e1 100644
 --- a/main/protocols/protocol.h
 +++ b/main/protocols/protocol.h
-@@ -66,6 +66,7 @@ public:
+@@ -66,6 +66,9 @@ public:
      virtual void SendStopListening();
      virtual void SendAbortSpeaking(AbortReason reason);
      virtual void SendMcpMessage(const std::string& message);
 +    virtual void SendDeskArrival(int face_count, float score);
++    virtual void SendHandWave(const char* side, float intensity);
++    virtual void SendVisionFrame(const std::string& b64_jpeg);
  
  protected:
      std::function<void(const cJSON* root)> on_incoming_json_;
