@@ -90,6 +90,95 @@ func extraGeminiTools() []map[string]any {
 					},
 				},
 				{
+					"name":        "morning_briefing",
+					"description": "Call IMMEDIATELY whenever Alfie says 'Morning Alfred', 'Good morning Alfred', or 'Alfred, I'm awake'. Fetches local weather, all of today's Home Assistant calendar events, Got to Go uptime status, and saved reminders so Alfred can deliver a crisp 20-second Jarvis morning briefing.",
+					"parameters": map[string]any{
+						"type":       "OBJECT",
+						"properties": map[string]any{},
+					},
+				},
+				{
+					"name":        "check_got_to_go",
+					"description": "Check live uptime, HTTP status, and response time for Alfie's Got to Go app (https://www.got-to-go.co.uk).",
+					"parameters": map[string]any{
+						"type":       "OBJECT",
+						"properties": map[string]any{},
+					},
+				},
+				{
+					"name":        "enroll_face",
+					"description": "Capture a photo from Alfred's desk camera and memorise a person's face (e.g. 'Alfie' or a friend/family member's name).",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"name": map[string]any{
+								"type":        "STRING",
+								"description": "Name of the person to remember (e.g. 'Alfie', 'Sarah').",
+							},
+						},
+						"required": []string{"name"},
+					},
+				},
+				{
+					"name":        "list_enrolled_faces",
+					"description": "List all people whose faces Alfred has memorised.",
+					"parameters": map[string]any{
+						"type":       "OBJECT",
+						"properties": map[string]any{},
+					},
+				},
+				{
+					"name":        "forget_face",
+					"description": "Delete a memorised face by name.",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"name": map[string]any{
+								"type":        "STRING",
+								"description": "Name of the person to forget.",
+							},
+						},
+						"required": []string{"name"},
+					},
+				},
+				{
+					"name":        "identify_person",
+					"description": "Look through Alfred's desk camera and identify who is in front of the desk using enrolled reference faces.",
+					"parameters": map[string]any{
+						"type":       "OBJECT",
+						"properties": map[string]any{},
+					},
+				},
+				{
+					"name":        "start_focus_mode",
+					"description": "Start a Focus Mode sprint (default 25 minutes). Suppresses non-urgent greetings/waves, shows cool eyes, updates the StackChan screen timer, and announces when the sprint completes.",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"minutes": map[string]any{
+								"type":        "NUMBER",
+								"description": "Duration in minutes (default 25).",
+							},
+						},
+					},
+				},
+				{
+					"name":        "stop_focus_mode",
+					"description": "Stop an active Focus Mode sprint early.",
+					"parameters": map[string]any{
+						"type":       "OBJECT",
+						"properties": map[string]any{},
+					},
+				},
+				{
+					"name":        "focus_status",
+					"description": "Check whether Focus Mode is active and how much time remains.",
+					"parameters": map[string]any{
+						"type":       "OBJECT",
+						"properties": map[string]any{},
+					},
+				},
+				{
 					"name":        "daily_briefing",
 					"description": "Gather a concise snapshot of today's weather, home state, upcoming calendar events, and saved notes so Alfred can brief Alfie.",
 					"parameters": map[string]any{
@@ -116,6 +205,14 @@ func extraGeminiTools() []map[string]any {
 					},
 				},
 				{
+					"name":        "show_grok_bots",
+					"description": "Display the touchscreen Grok Bot picker on Alfred's screen (Alfred, Cameron, Finn Dyer). Call this automatically whenever Sir says 'can I talk to Grok Bot', 'show my Grok Bots', or 'switch Grok Bot' without naming a specific bot.",
+					"parameters": map[string]any{
+						"type":       "OBJECT",
+						"properties": map[string]any{},
+					},
+				},
+				{
 					"name":        "talk_to_grok_bot",
 					"description": "Page Alfie's Grok Bot agent when Sir says 'can I talk to Grok Bot' or 'ask Grok Bot to...'. Sends his message directly to Grok Bot.",
 					"parameters": map[string]any{
@@ -124,6 +221,10 @@ func extraGeminiTools() []map[string]any {
 							"message": map[string]any{
 								"type":        "STRING",
 								"description": "What Sir wants to tell or ask Grok Bot.",
+							},
+							"target_bot": map[string]any{
+								"type":        "STRING",
+								"description": "Optional bot to page: 'alfred', 'cameron', or 'finn_dyer'. Defaults to whichever Grok Bot is currently selected.",
 							},
 							"include_camera_summary": map[string]any{
 								"type":        "BOOLEAN",

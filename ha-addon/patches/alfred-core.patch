@@ -1,8 +1,8 @@
 diff --git a/stackchan-server/server/internal/cmd/cmd.go b/stackchan-server/server/internal/cmd/cmd.go
-index e143bde..962f40b 100644
+index e143bde..b59cc7f 100644
 --- a/stackchan-server/server/internal/cmd/cmd.go
 +++ b/stackchan-server/server/internal/cmd/cmd.go
-@@ -53,6 +53,35 @@ var (
+@@ -53,6 +53,43 @@ var (
  				ai.HandleWS(r.Response.Writer, r.Request)
  			})
  
@@ -25,6 +25,14 @@ index e143bde..962f40b 100644
 +			s.BindHandler("/alfred/sentry", func(r *ghttp.Request) {
 +				ai.HandleSentry(r.Response.Writer, r.Request)
 +			})
++			s.BindHandler("/alfred/gottogo-event", func(r *ghttp.Request) {
++				ai.HandleGotToGoEvent(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/alfred/speak-from-grok", func(r *ghttp.Request) {
++				ai.HandleSpeakFromGrok(r.Response.Writer, r.Request)
++			})
++			ai.StartGotToGoMonitor()
++			ai.StartMoodAndGlanceLoops()
 +			s.BindHandler("/vinci/say", func(r *ghttp.Request) {
 +				ai.HandleSay(r.Response.Writer, r.Request)
 +			})
@@ -39,7 +47,7 @@ index e143bde..962f40b 100644
  			boot.InitCron()
  
 diff --git a/stackchan-server/server/internal/service/ai/gemini_client.go b/stackchan-server/server/internal/service/ai/gemini_client.go
-index eee7797..7146837 100644
+index eee7797..5ad4abb 100644
 --- a/stackchan-server/server/internal/service/ai/gemini_client.go
 +++ b/stackchan-server/server/internal/service/ai/gemini_client.go
 @@ -103,6 +103,11 @@ func dialGeminiSession(
@@ -100,7 +108,7 @@ index eee7797..7146837 100644
  		}
  	}
  
-@@ -406,7 +435,41 @@ func (s *geminiSession) handleToolCall(tc map[string]any) {
+@@ -406,7 +435,61 @@ func (s *geminiSession) handleToolCall(tc map[string]any) {
  		args := stripArgKeyQuotes(raw)
  		g.Log().Infof(s.logCtx, "[GM] tool=%s args=%v", name, args)
  
@@ -123,6 +131,26 @@ index eee7797..7146837 100644
 +			result, dispErr = listMemoriesTool(args)
 +		case "ha_get_calendar_events":
 +			result, dispErr = getCalendarEvents(s.ha, args)
++		case "morning_briefing":
++			result, dispErr = morningBriefingTool(s.ha, args)
++		case "check_got_to_go":
++			result, dispErr = checkGotToGoTool(args)
++		case "enroll_face":
++			result, dispErr = enrollFaceTool(args)
++		case "list_enrolled_faces":
++			result, dispErr = listEnrolledFacesTool(args)
++		case "forget_face":
++			result, dispErr = forgetFaceTool(args)
++		case "identify_person":
++			result, dispErr = identifyPersonTool(args)
++		case "start_focus_mode":
++			result, dispErr = startFocusModeTool(s.ha, args)
++		case "stop_focus_mode":
++			result, dispErr = stopFocusModeTool(args)
++		case "focus_status":
++			result, dispErr = focusStatusTool(args)
++		case "show_grok_bots":
++			result, dispErr = showGrokBotsTool(args)
 +		case "daily_briefing":
 +			result, dispErr = dailyBriefing(s.ha, args)
 +		case "ask_smart_ai":
@@ -196,7 +224,7 @@ index 1ddbd06..3e3f7a4 100644
  
  	case "openai", "":
 diff --git a/stackchan-server/server/internal/service/ai/ws_simulator.go b/stackchan-server/server/internal/service/ai/ws_simulator.go
-index 90352e2..bc593e8 100644
+index 90352e2..588d544 100644
 --- a/stackchan-server/server/internal/service/ai/ws_simulator.go
 +++ b/stackchan-server/server/internal/service/ai/ws_simulator.go
 @@ -26,6 +26,7 @@ import (
@@ -254,7 +282,7 @@ index 90352e2..bc593e8 100644
  	g.Log().Infof(ctx, "[WS] device=%s session closed", deviceID)
  	rt.Close()
  	closeHAClient(ha)
-@@ -418,6 +433,14 @@ func (s *wsSession) run(ctx context.Context) {
+@@ -418,6 +433,16 @@ func (s *wsSession) run(ctx context.Context) {
  			s.handleHello(ctx)
  		case "listen":
  			s.handleListen(ctx, msg)
@@ -266,18 +294,21 @@ index 90352e2..bc593e8 100644
 +			go s.handleHandWave(ctx, msg)
 +		case "sentry_alert":
 +			go s.handleSentryAlert(ctx, msg)
++		case "grok_bot_selected":
++			s.handleGrokBotSelected(ctx, msg)
  		case "abort":
  			s.activity.playbackDone(time.Now())
  			s.vad.reset()
-@@ -459,6 +482,7 @@ func (s *wsSession) handleHello(ctx context.Context) {
+@@ -459,6 +484,8 @@ func (s *wsSession) handleHello(ctx context.Context) {
  	if aware, ok := s.rt.(AsyncDeliveryAware); ok {
  		aware.SetDeliveryReady(true)
  	}
 +	s.syncSentryState()
++	go broadcastGlanceSync()
  	g.Log().Infof(ctx, "[WS] device=%s session=%s hello OK", s.deviceID, sessionID)
  }
  
-@@ -623,8 +647,43 @@ func (s *wsSession) pingLoop(ctx context.Context) {
+@@ -623,8 +650,43 @@ func (s *wsSession) pingLoop(ctx context.Context) {
  			s.writeMu.Lock()
  			_ = s.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
  			s.writeMu.Unlock()

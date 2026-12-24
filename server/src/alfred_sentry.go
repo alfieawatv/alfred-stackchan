@@ -156,10 +156,27 @@ func (s *wsSession) handleSentryAlert(ctx context.Context, msg map[string]any) {
 	}
 
 	summary := fmt.Sprintf("Sentry detected %s near the desk (faces=%d).", trigger, faces)
+	matchedFace := ""
 	if hasFrame {
+		if len(defaultFaceStore.List()) > 0 {
+			if match, err := identifyFromFrame(frame.Base64Data, frame.MimeType); err == nil && match.MatchedName != "" {
+				matchedFace = match.MatchedName
+				if match.IsSir {
+					summary = "Sentry spotted Sir (Alfie) at the desk."
+				} else if !strings.EqualFold(match.MatchedName, "unknown") {
+					summary = fmt.Sprintf("Sentry spotted %s (%s confidence) near the desk.", match.MatchedName, match.Confidence)
+				} else {
+					summary = "Sentry spotted an UNKNOWN person near the desk."
+				}
+			}
+		}
 		hint := "You are Alfred's security sentry. Describe what is happening in this desk camera snapshot in ONE crisp, factual sentence."
 		if desc, err := geminiComposeWithImage(hint, "Describe who or what triggered the sentry alert.", frame.MimeType, frame.Base64Data); err == nil && desc != "" {
-			summary = desc
+			if matchedFace != "" {
+				summary = summary + " " + desc
+			} else {
+				summary = desc
+			}
 		}
 	}
 
@@ -313,8 +330,15 @@ func talkToGrokBotTool(args map[string]any) (string, error) {
 			camCtx = desc
 		}
 	}
+	target := GetSelectedGrokBot()
+	if tb, ok := args["target_bot"].(string); ok && strings.TrimSpace(tb) != "" {
+		target = SetSelectedGrokBot(tb)
+	}
 	payload := map[string]any{
 		"type":           "talk_to_grok_bot",
+		"target_bot":     target.ID,
+		"target_bot_id":  target.UUID,
+		"target_bot_name": target.Name,
 		"message":        message,
 		"camera_context": camCtx,
 		"timestamp":      time.Now().UTC().Format(time.RFC3339),
@@ -322,5 +346,132 @@ func talkToGrokBotTool(args map[string]any) (string, error) {
 	if err := postGrokBotWebhook(payload); err != nil {
 		return "Could not reach Grok Bot (" + err.Error() + "). Let Sir know he can paste his Grok Bot webhook secret in Home Assistant add-on settings.", nil
 	}
-	return "Paged Grok Bot successfully. Confirm to Sir: 'I've paged Grok Bot for you, Sir—your chat is ready.'", nil
+	return fmt.Sprintf("Paged %s (Grok Bot) successfully. Confirm to Sir: 'I've paged %s for you, Sir—your chat is ready.'", target.Name, target.Name), nil
+}
+
+func checkBearerAuth(authHeader, expectedSecret string) bool {
+	expectedSecret = strings.TrimSpace(expectedSecret)
+	if expectedSecret == "" {
+		return false
+	}
+	const prefix = "Bearer "
+	if !strings.HasPrefix(authHeader, prefix) {
+		return false
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(authHeader, prefix))
+	return token != "" && token == expectedSecret
+}
+
+// HandleSpeakFromGrok handles POST /alfred/speak-from-grok (authenticated via Bearer grok_bot_webhook_secret).
+func HandleSpeakFromGrok(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "POST required"})
+		return
+	}
+	secret := g.Cfg().MustGet(gctx.New(), "ai.grok_bot_webhook_secret", "").String()
+	if !checkBearerAuth(r.Header.Get("Authorization"), secret) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "unauthorized"})
+		return
+	}
+	var body struct {
+		Text    string `json:"text"`
+		Emotion string `json:"emotion"`
+	}
+	raw, _ := io.ReadAll(r.Body)
+	if err := json.Unmarshal(raw, &body); err != nil || strings.TrimSpace(body.Text) == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "text required"})
+		return
+	}
+	session := anyActiveSession()
+	if session == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "no device connected"})
+		return
+	}
+	pcm, err := geminiTTS(strings.TrimSpace(body.Text))
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "tts: " + err.Error()})
+		return
+	}
+	_ = session.speakPCM(pcm)
+	emo := strings.TrimSpace(body.Emotion)
+	if emo == "" {
+		emo = classifyEmotion(body.Text)
+	}
+	_ = session.sendJSON(map[string]any{"type": "llm", "emotion": emo})
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "emotion": emo})
+}
+
+type GrokBotInfo struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	UUID string `json:"-"`
+}
+
+var grokBotCatalog = []GrokBotInfo{
+	{ID: "alfred", Name: "Alfred", UUID: "c2c2bac5-0b50-44ba-b504-b23f7ce7a934"},
+	{ID: "cameron", Name: "Cameron", UUID: "47f90038-3715-4f15-b81e-c4d7627a130d"},
+	{ID: "finn_dyer", Name: "Finn Dyer", UUID: "7d1035e8-c72f-4add-b4df-68b693c0d5f4"},
+}
+
+var (
+	selectedGrokBotMu sync.RWMutex
+	selectedGrokBot   = "alfred"
+)
+
+func resolveGrokBot(nameOrID string) GrokBotInfo {
+	q := strings.ToLower(strings.TrimSpace(nameOrID))
+	for _, b := range grokBotCatalog {
+		if q == b.ID || q == strings.ToLower(b.Name) || (q == "finn" && b.ID == "finn_dyer") {
+			return b
+		}
+	}
+	return grokBotCatalog[0]
+}
+
+func SetSelectedGrokBot(nameOrID string) GrokBotInfo {
+	b := resolveGrokBot(nameOrID)
+	selectedGrokBotMu.Lock()
+	selectedGrokBot = b.ID
+	selectedGrokBotMu.Unlock()
+	return b
+}
+
+func GetSelectedGrokBot() GrokBotInfo {
+	selectedGrokBotMu.RLock()
+	id := selectedGrokBot
+	selectedGrokBotMu.RUnlock()
+	return resolveGrokBot(id)
+}
+
+func showGrokBotsTool(_ map[string]any) (string, error) {
+	cur := GetSelectedGrokBot()
+	bots := make([]map[string]string, 0, len(grokBotCatalog))
+	for _, b := range grokBotCatalog {
+		bots = append(bots, map[string]string{"id": b.ID, "name": b.Name})
+	}
+	if session := anyActiveSession(); session != nil {
+		_ = session.sendJSON(map[string]any{
+			"type":     "grok_bot_picker",
+			"show":     true,
+			"selected": cur.ID,
+			"bots":     bots,
+		})
+	}
+	return fmt.Sprintf("Displayed the Grok Bot picker on Alfred's screen (currently selected: %s). Invite Sir to tap Alfred, Cameron, or Finn Dyer on the screen, or name which one he'd like to speak with.", cur.Name), nil
+}
+
+func (s *wsSession) handleGrokBotSelected(ctx context.Context, msg map[string]any) {
+	botID, _ := msg["bot_id"].(string)
+	botName, _ := msg["bot_name"].(string)
+	if botID == "" {
+		botID = botName
+	}
+	chosen := SetSelectedGrokBot(botID)
+	g.Log().Infof(ctx, "[GROK-PICKER] Sir selected Grok Bot: %s (%s)", chosen.Name, chosen.UUID)
 }

@@ -1,6 +1,6 @@
 name: "Alfred StackChan Server"
-description: "Jarvis-like British-butler voice server for M5Stack StackChan (Gemini Live free tier + Home Assistant + proactive desk arrival)"
-version: "1.2.0"
+description: "Jarvis-like British-butler voice server for M5Stack StackChan (Gemini Live free tier + Home Assistant + Morning Briefing + Got to Go + FaceID + Focus Mode + Grok Bot Picker)"
+version: "1.3.0"
 slug: "alfred_stackchan"
 init: false
 arch:
@@ -21,7 +21,13 @@ options:
   gemini_voice: "Charon"
   alfred_push_voice: "Charon"
   timezone: "Europe/London"
+  weather_location: "London, UK"
+  gottogo_url: "https://www.got-to-go.co.uk"
+  gottogo_check_interval_minutes: 5
   desk_cooldown_minutes: 15
+  desk_nudge_minutes: 120
+  focus_scene: ""
+  music_sync_enabled: true
   wave_cooldown_seconds: 15
   sentry_cooldown_seconds: 60
   smart_ai_api_key: ""
@@ -43,7 +49,13 @@ schema:
   gemini_voice: str
   alfred_push_voice: str
   timezone: str
+  weather_location: str
+  gottogo_url: str
+  gottogo_check_interval_minutes: int(0,1440)
   desk_cooldown_minutes: int(0,1440)
+  desk_nudge_minutes: int(0,1440)
+  focus_scene: str?
+  music_sync_enabled: bool
   wave_cooldown_seconds: int(0,300)
   sentry_cooldown_seconds: int(10,3600)
   smart_ai_api_key: password?
