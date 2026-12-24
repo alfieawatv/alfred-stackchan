@@ -22,3 +22,9 @@ Turns your M5Stack StackChan (CoreS3) into **Alfred** — a Jarvis-meets-British
 - Addresses you naturally as **Sir** (Jarvis / British butler style).
 - **Hand-wave detection:** Responds proactively when you wave at StackChan (configurable `wave_cooldown_seconds`, default `15`, respects quiet hours).
 - **Live object & gesture vision:** Streams QVGA camera snapshots into Gemini Live during conversation and supports the `look_now` tool.
+
+## v1.2.0 Highlights
+- **Wake word "Alfred" / "Hey Alfred"** (ESP-SR English MultiNet 7 `mn7_en` in the new firmware).
+- **Smart AI fallback (`ask_smart_ai`):** Optional `smart_ai_api_key` (free Groq key at console.groq.com or OpenAI API key).
+- **Grok Bot integration (`talk_to_grok_bot`):** Optional `grok_bot_webhook_secret` (URL pre-filled).
+- **Sentry Mode:** Say *"Sentry mode"* / *"Stand down"* or call `POST /alfred/sentry`. Alerts both Grok Bot and Home Assistant `notify.notify`.

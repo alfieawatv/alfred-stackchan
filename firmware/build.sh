@@ -14,7 +14,7 @@ set -euo pipefail
 UPSTREAM=https://github.com/78/xiaozhi-esp32.git
 UPSTREAM_COMMIT=4632dc51f0a5ad26e08542e131e6e48da41e4ff3
 LANG_CODE=${LANG_CODE:-en-US}
-WAKE_WORD=${WAKE_WORD:-wn9_jarvis_tts}
+WAKE_WORD=${WAKE_WORD:-custom}
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-$HERE/build-work}
 
@@ -25,7 +25,13 @@ if [ ! -d "$WORK/.git" ]; then
 fi
 cd "$WORK"
 
-build() { python3 ./scripts/build.py m5stack/core-s3 --language "$LANG_CODE" --wake-word "$WAKE_WORD"; }
+build() {
+    if [ "$WAKE_WORD" = "custom" ]; then
+        python3 ./scripts/build.py m5stack/core-s3 --language "$LANG_CODE"
+    else
+        python3 ./scripts/build.py m5stack/core-s3 --language "$LANG_CODE" --wake-word "$WAKE_WORD"
+    fi
+}
 
 # Replace otto-gif emoji set with our 21 animated eye expressions
 GIFS=managed_components/txp666__otto-emoji-gif-component/gifs

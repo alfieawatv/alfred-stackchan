@@ -20,7 +20,7 @@ index ab6c8a7..f1e9139 100644
                      )
  
 diff --git a/main/application.cc b/main/application.cc
-index 31de205..b5ae1e2 100644
+index 31de205..cf17604 100644
 --- a/main/application.cc
 +++ b/main/application.cc
 @@ -187,6 +187,16 @@ void Application::Run() {
@@ -101,7 +101,7 @@ index 31de205..b5ae1e2 100644
          });
      });
  
-@@ -672,8 +717,11 @@ void Application::InitializeProtocol() {
+@@ -672,8 +717,18 @@ void Application::InitializeProtocol() {
              if (cJSON_IsString(emotion)) {
                  Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
                      display->SetEmotion(emotion_str.c_str());
@@ -110,10 +110,17 @@ index 31de205..b5ae1e2 100644
              }
 +        } else if (strcmp(type->valuestring, "vision_request") == 0) {
 +            Board::GetInstance().RequestVisionFrame();
++        } else if (strcmp(type->valuestring, "sentry_mode") == 0) {
++            auto enabled = cJSON_GetObjectItem(root, "enabled");
++            bool en = cJSON_IsTrue(enabled);
++            Schedule([display, en]() {
++                Board::GetInstance().SetSentryMode(en);
++                display->SetEmotion(en ? "cool" : "neutral");
++            });
          } else if (strcmp(type->valuestring, "mcp") == 0) {
              auto payload = cJSON_GetObjectItem(root, "payload");
              if (cJSON_IsObject(payload)) {
-@@ -830,7 +878,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
+@@ -830,7 +885,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
      board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
  
      if (!protocol_->IsAudioChannelOpened()) {
@@ -122,7 +129,7 @@ index 31de205..b5ae1e2 100644
              // Return to idle so the device is not stuck in the connecting
              // state (not every failure path reports a network error)
              SetDeviceState(kDeviceStateIdle);
-@@ -966,7 +1014,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+@@ -966,7 +1021,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
      board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
  
      if (!protocol_->IsAudioChannelOpened()) {
@@ -131,7 +138,7 @@ index 31de205..b5ae1e2 100644
              // Return to idle so the device is not stuck in the connecting
              // state (not every failure path reports a network error), and
              // wake word detection is re-enabled by the idle state handler.
-@@ -1372,3 +1420,38 @@ void Application::ResetProtocol() {
+@@ -1372,3 +1427,48 @@ void Application::ResetProtocol() {
          protocol_.reset();
      });
  }
@@ -170,11 +177,21 @@ index 31de205..b5ae1e2 100644
 +        protocol_->SendVisionFrame(*b64_jpeg);
 +    });
 +}
++
++void Application::NotifySentryAlert(const std::string& trigger, int faces, float intensity) {
++    Schedule([this, trigger, faces, intensity]() {
++        if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
++            return;
++        }
++        ESP_LOGW(TAG, "Alfred SENTRY ALERT (%s, faces=%d, intensity=%.2f)", trigger.c_str(), faces, intensity);
++        protocol_->SendSentryAlert(trigger.c_str(), faces, intensity);
++    });
++}
 diff --git a/main/application.h b/main/application.h
-index f2b9a00..036d64e 100644
+index f2b9a00..bbe71e3 100644
 --- a/main/application.h
 +++ b/main/application.h
-@@ -87,6 +87,10 @@ public:
+@@ -87,6 +87,11 @@ public:
       */
      void Alert(const char* status, const char* message, const char* emotion = "", const std::string_view& sound = "");
      void DismissAlert();
@@ -182,10 +199,11 @@ index f2b9a00..036d64e 100644
 +    void NotifyHandWave(const std::string& side, float intensity);
 +    void SendVisionFrame(std::shared_ptr<std::string> b64_jpeg);
 +    bool IsConversationActive() const;
++    void NotifySentryAlert(const std::string& trigger, int faces, float intensity);
  
      void AbortSpeaking(AbortReason reason);
  
-@@ -152,6 +156,11 @@ private:
+@@ -152,6 +157,11 @@ private:
      bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
      bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
      int clock_ticks_ = 0;
@@ -241,17 +259,33 @@ index 3823d10..b13b032 100644
      if (processing_task_ == nullptr) {
          ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
                   heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+diff --git a/main/audio/wake_words/custom_wake_word.cc b/main/audio/wake_words/custom_wake_word.cc
+index 681d02c..f1e3952 100644
+--- a/main/audio/wake_words/custom_wake_word.cc
++++ b/main/audio/wake_words/custom_wake_word.cc
+@@ -120,6 +120,10 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list)
+     multinet_model_data_ = multinet_->create(mn_name_, duration_);
+     multinet_->set_det_threshold(multinet_model_data_, threshold_);
+     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
++    // Alfred: support both "ALFRED" and "HEY ALFRED" for natural wake
++    if (commands_.size() == 1 && commands_[0].command == "ALFRED") {
++        commands_.push_back({"HEY ALFRED", "Hey Alfred", "wake"});
++    }
+     esp_mn_commands_clear();
+     for (int i = 0; i < commands_.size(); i++) {
+         esp_mn_commands_add(i + 1, commands_[i].command.c_str());
 diff --git a/main/boards/common/board.h b/main/boards/common/board.h
-index 19d3f2f..070b675 100644
+index 19d3f2f..82c75f3 100644
 --- a/main/boards/common/board.h
 +++ b/main/boards/common/board.h
-@@ -82,6 +82,9 @@ public:
+@@ -82,6 +82,10 @@ public:
      virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;
      virtual std::string GetBoardJson() = 0;
      virtual std::string GetDeviceStatusJson() = 0;
 +    virtual void OnEmotion(const char* emotion) { (void)emotion; }  // vinci: head gestures
 +    virtual void PauseVision(int ms) { (void)ms; }  // vinci: see application.cc
 +    virtual void RequestVisionFrame() {}            // alfred: on-demand snapshot
++    virtual void SetSentryMode(bool enabled) { (void)enabled; }  // alfred: sentry mode
  };
  
  #define DECLARE_BOARD(BOARD_CLASS_NAME) \
@@ -321,10 +355,10 @@ index f36d26a..4803f8f 100644
      virtual bool SetHMirror(bool enabled) override;
      virtual bool SetVFlip(bool enabled) override;
 diff --git a/main/boards/m5stack/core-s3/config.json b/main/boards/m5stack/core-s3/config.json
-index 0180483..230e7d6 100644
+index 0180483..1e2227c 100644
 --- a/main/boards/m5stack/core-s3/config.json
 +++ b/main/boards/m5stack/core-s3/config.json
-@@ -13,8 +13,17 @@
+@@ -13,8 +13,28 @@
                  "CONFIG_SPIRAM_MODE_QUAD=y",
                  "CONFIG_CAMERA_GC0308=y",
                  "CONFIG_CAMERA_GC0308_AUTO_DETECT_DVP_INTERFACE_SENSOR=y",
@@ -338,7 +372,18 @@ index 0180483..230e7d6 100644
 +                "CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=16",
 +                "CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y",
 +                "CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y",
-+                "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y"
++                "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y",
++                "CONFIG_WAKE_WORD_DISABLED=n",
++                "CONFIG_USE_ESP_WAKE_WORD=n",
++                "CONFIG_USE_AFE_WAKE_WORD=n",
++                "CONFIG_USE_CUSTOM_WAKE_WORD=y",
++                "CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS=n",
++                "CONFIG_SR_MN_CN_NONE=y",
++                "CONFIG_SR_MN_EN_NONE=n",
++                "CONFIG_SR_MN_EN_MULTINET7_QUANT=y",
++                "CONFIG_CUSTOM_WAKE_WORD=\"ALFRED\"",
++                "CONFIG_CUSTOM_WAKE_WORD_DISPLAY=\"Alfred\"",
++                "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=20"
              ]
          }
      ]
@@ -347,10 +392,10 @@ index 0180483..230e7d6 100644
 \ No newline at end of file
 diff --git a/main/boards/m5stack/core-s3/face_tracker.h b/main/boards/m5stack/core-s3/face_tracker.h
 new file mode 100755
-index 0000000..6e0ccef
+index 0000000..7f20be9
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/face_tracker.h
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,304 @@
 +// alfred: face tracking + lightweight hand-wave detection + PSRAM-safe vision snapshots.
 +//
 +// esp-dl's MSR+MNP face detector (espressif/human_face_detect, model in flash
@@ -397,6 +442,7 @@ index 0000000..6e0ccef
 +
 +    // Request an immediate vision frame on the next camera tick (used by server vision_request or hand_wave).
 +    void RequestVisionFrame() { vision_requested_.store(true); }
++    void SetSentryMode(bool en) { sentry_mode_.store(en); }
 +
 +private:
 +    static constexpr const char* kTag = "FaceTracker";
@@ -410,6 +456,7 @@ index 0000000..6e0ccef
 +    int w_ = 0, h_ = 0;
 +    std::atomic<int64_t> pause_until_{0};
 +    std::atomic<bool> vision_requested_{false};
++    std::atomic<bool> sentry_mode_{false};
 +
 +    uint8_t prev_grid_[kGridN] = {};
 +    uint8_t cur_grid_[kGridN] = {};
@@ -553,6 +600,7 @@ index 0000000..6e0ccef
 +        int64_t last_arrival_ms = 0;
 +        int64_t last_wave_ms = 0;
 +        int64_t last_vision_ms = 0;
++        int64_t last_sentry_alert_ms = 0;
 +        int consecutive_faces = 0;
 +        bool was_absent = true;
 +        while (true) {
@@ -593,8 +641,16 @@ index 0000000..6e0ccef
 +            float wave_intensity = 0.0f;
 +            if (DetectHandWave(now_ms, last_wave_ms, wave_side, wave_intensity)) {
 +                head_->GlanceToward(wave_side);
-+                Application::GetInstance().NotifyHandWave(wave_side, wave_intensity);
-+                vision_requested_.store(true);
++                if (sentry_mode_.load()) {
++                    if (now_ms - last_sentry_alert_ms >= 30000) {
++                        last_sentry_alert_ms = now_ms;
++                        SendSnapshot();
++                        Application::GetInstance().NotifySentryAlert("motion", 0, wave_intensity);
++                    }
++                } else {
++                    Application::GetInstance().NotifyHandWave(wave_side, wave_intensity);
++                    vision_requested_.store(true);
++                }
 +            }
 +
 +            // 2. Live vision snapshot (on-demand OR every 2.5s while conversation is active)
@@ -626,7 +682,13 @@ index 0000000..6e0ccef
 +            float dx = (best->box[0] + best->box[2]) / (float)w_ - 1.0f;
 +            float dy = (best->box[1] + best->box[3]) / (float)h_ - 1.0f;
 +            head_->SeeFace(dx, dy);
-+            if (was_absent && consecutive_faces >= 5 && (now_ms - last_arrival_ms) >= 30000) {
++            if (sentry_mode_.load()) {
++                if (consecutive_faces >= 2 && (now_ms - last_sentry_alert_ms) >= 30000) {
++                    last_sentry_alert_ms = now_ms;
++                    SendSnapshot();
++                    Application::GetInstance().NotifySentryAlert("face", (int)faces.size(), best->score);
++                }
++            } else if (was_absent && consecutive_faces >= 5 && (now_ms - last_arrival_ms) >= 30000) {
 +                was_absent = false;
 +                last_arrival_ms = now_ms;
 +                Application::GetInstance().NotifyDeskArrival((int)faces.size(), best->score);
@@ -640,10 +702,10 @@ index 0000000..6e0ccef
 +};
 diff --git a/main/boards/m5stack/core-s3/head_motion.h b/main/boards/m5stack/core-s3/head_motion.h
 new file mode 100755
-index 0000000..c8f8402
+index 0000000..c4aded4
 --- /dev/null
 +++ b/main/boards/m5stack/core-s3/head_motion.h
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,335 @@
 +// vinci: calm head motion for the StackChan servos.
 +//
 +// Hardware (from m5stack/StackChan-BSP): two Feetech SCS0009 on UART1, 1 Mbaud,
@@ -765,6 +827,15 @@ index 0000000..c8f8402
 +        if (NowMs() - face_ms_ < kFaceMemoryMs) face_ms_ = NowMs();
 +    }
 +
++    void SetSentryMode(bool en) {
++        std::lock_guard<std::mutex> lock(mu_);
++        sentry_mode_ = en;
++        if (en) {
++            gesture_ = {{-35.0f, 44.0f, 1500}, {35.0f, 44.0f, 1500}, {0.0f, 44.0f, 1000}};
++            arrived_ms_ = -1;
++        }
++    }
++
 +    float Yaw() const { return pos_[0]; }
 +    float Pitch() const { return pos_[1]; }
 +
@@ -807,6 +878,9 @@ index 0000000..c8f8402
 +    float home_[2] = {0, 40};      // learned usual seat of the user
 +    int64_t seen_ms_ = -1000000;
 +    int search_step_ = -1;         // -1: not searching
++    bool sentry_mode_ = false;
++    int64_t last_sentry_scan_ms_ = 0;
++    float sentry_dir_ = 1.0f;
 +    std::deque<Key> gesture_;
 +    int64_t arrived_ms_ = -1;
 +    std::mutex mu_;
@@ -859,7 +933,12 @@ index 0000000..c8f8402
 +                    // speech on arrival): one search pass.
 +                    tracking = false;
 +                    StartSearch();
-+                } else if (search_step_ >= 0) {
++                } else if (sentry_mode_ && NowMs() - face_ms_ > 3000 && NowMs() - last_sentry_scan_ms_ > 6500) {
++            last_sentry_scan_ms_ = NowMs();
++            sentry_dir_ = -sentry_dir_;
++            gesture_ = {{sentry_dir_ * 38.0f, 44.0f, 1800}};
++            arrived_ms_ = -1;
++        } else if (search_step_ >= 0) {
 +                    SetTarget(seen_[0] + kSearch[search_step_], seen_[1]);
 +                    if (Arrived()) {
 +                        if (arrived_ms_ < 0) arrived_ms_ = now;
@@ -963,7 +1042,7 @@ index 0000000..c8f8402
 +    }
 +};
 diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
-index 83d1259..61e9d4c 100644
+index 83d1259..f16a893 100644
 --- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
 +++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
 @@ -6,6 +6,8 @@
@@ -1002,13 +1081,14 @@ index 83d1259..61e9d4c 100644
      }
  
      virtual AudioCodec* GetAudioCodec() override {
-@@ -386,6 +392,10 @@ public:
+@@ -386,6 +392,11 @@ public:
          WifiBoard::SetPowerSaveLevel(level);
      }
  
 +    virtual void OnEmotion(const char* emotion) override { head_.OnEmotion(emotion); }
 +    virtual void PauseVision(int ms) override { face_.Pause(ms); }
 +    virtual void RequestVisionFrame() override { face_.RequestVisionFrame(); }
++    virtual void SetSentryMode(bool enabled) override { head_.SetSentryMode(enabled); face_.SetSentryMode(enabled); }
 +
      virtual Backlight *GetBacklight() override {
          static CustomBacklight backlight(pmic_);
@@ -1050,7 +1130,7 @@ index 2473f56..35b81a0 100644
    espressif/esp_lcd_co5300: ^2.1.0
    espressif/esp_lcd_ili9341: ^2.1.0
 diff --git a/main/protocols/protocol.cc b/main/protocols/protocol.cc
-index ac591b5..6878c59 100644
+index ac591b5..427752a 100644
 --- a/main/protocols/protocol.cc
 +++ b/main/protocols/protocol.cc
 @@ -105,6 +105,33 @@ void Protocol::SendMcpMessage(const std::string& payload) {
@@ -1087,33 +1167,45 @@ index ac591b5..6878c59 100644
  bool Protocol::IsTimeout() const {
      const int kTimeoutSeconds = 120;
      auto now = std::chrono::steady_clock::now();
+@@ -115,3 +142,11 @@ bool Protocol::IsTimeout() const {
+     }
+     return timeout;
+ }
++
++void Protocol::SendSentryAlert(const char* trigger, int faces, float intensity) {
++    char buf[192];
++    snprintf(buf, sizeof(buf),
++             "{\"session_id\":\"%s\",\"type\":\"sentry_alert\",\"trigger\":\"%s\",\"faces\":%d,\"intensity\":%.2f}",
++             session_id_.c_str(), trigger ? trigger : "motion", faces, intensity);
++    SendText(buf);
++}
 diff --git a/main/protocols/protocol.h b/main/protocols/protocol.h
-index cfa0dd2..68712e1 100644
+index cfa0dd2..6bb7def 100644
 --- a/main/protocols/protocol.h
 +++ b/main/protocols/protocol.h
-@@ -66,6 +66,9 @@ public:
+@@ -66,6 +66,10 @@ public:
      virtual void SendStopListening();
      virtual void SendAbortSpeaking(AbortReason reason);
      virtual void SendMcpMessage(const std::string& message);
 +    virtual void SendDeskArrival(int face_count, float score);
 +    virtual void SendHandWave(const char* side, float intensity);
 +    virtual void SendVisionFrame(const std::string& b64_jpeg);
++    virtual void SendSentryAlert(const char* trigger, int faces, float intensity);
  
  protected:
      std::function<void(const cJSON* root)> on_incoming_json_;
 diff --git a/partitions/v2/16m_vinci.csv b/partitions/v2/16m_vinci.csv
 new file mode 100644
-index 0000000..32c1b0b
+index 0000000..308a8b3
 --- /dev/null
 +++ b/partitions/v2/16m_vinci.csv
-@@ -0,0 +1,10 @@
-+# Vinci: mirrors the partition table already on Alex's CoreS3 (read from
-+# flash 0x8000), so the table itself never needs reflashing and NVS stays.
+@@ -0,0 +1,9 @@
++# Alfred 16MB partition table (NVS stays at 0x9000; 5.375MB OTA slots + 5MB assets for MultiNet7 English)
 +# Name,   Type, SubType, Offset,   Size, Flags
 +nvs,      data, nvs,     0x9000,   0x4000,
 +otadata,  data, ota,     0xd000,   0x2000,
 +phy_init, data, phy,     0xf000,   0x1000,
-+ota_0,    app,  ota_0,   0x20000,  0x4F0000,
-+ota_1,    app,  ota_1,   0x510000, 0x4F0000,
-+assets,   data, spiffs,  0xa00000, 0x400000,
-+coredump, data, coredump,0xe00000, 0x10000,
++ota_0,    app,  ota_0,   0x20000,  0x560000,
++ota_1,    app,  ota_1,   0x580000, 0x560000,
++assets,   data, spiffs,  0xae0000, 0x500000,
++coredump, data, coredump,0xfe0000, 0x10000,

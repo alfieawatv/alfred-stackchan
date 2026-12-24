@@ -12,11 +12,14 @@ A complete, **$0/month** (Google Gemini Live free tier) upgrade kit that turns y
 
 ---
 
+- **Smart AI fallback (`ask_smart_ai`):** Escalates tough reasoning, coding, or complex factual questions to **Groq** ($0 free tier, `openai/gpt-oss-120b`) or OpenAI's ChatGPT API.
+- **Grok Bot integration (`talk_to_grok_bot`):** Say *"Alfred, can I talk to Grok Bot"* or *"Ask Grok Bot to..."* to page your Grok Bot agent directly.
+- **Sentry Mode (`set_sentry_mode`):** Say *"Sentry mode"* and Alfred scans the desk, reacts aloud if someone approaches, snapshots the camera, and instantly alerts both **Grok Bot** and **Home Assistant mobile notifications**.
+
 ## Hardware & Wake Word Notes
 
 - **Target hardware:** M5Stack StackChan (CoreS3, K151, 16MB flash, two Feetech SCS0009 servos).
-- **Active hardware wake word:** **`"Jarvis"`** (`wn9_jarvis_tts`, ESP-SR WakeNet on Core 0).
-  - *Why "Jarvis"?* ESP-SR's built-in WakeNet runs reliably alongside Core 1 `esp-dl` face tracking at 160 MHz without crashing or false-triggering, and ships with a pre-trained English `"Jarvis"` model (ESP-SR does not ship a pre-trained `"Alfred"` WakeNet model). Once awake — or when he greets you proactively at your desk — his name and persona are **Alfred**, and you can call him Alfred naturally.
+- **Active hardware wake word:** **`"Alfred"`** and **`"Hey Alfred"`** (ESP-SR English MultiNet 7 `mn7_en` custom wake word with `flite_g2p` phonemizer on Core 0).
 - **Desk-arrival detection:** The StackChan camera requires **5 consecutive face frames (~1 second)** after **>= 30 seconds of absence** before sending a `desk_arrival` event over WebSocket so someone walking past won't trigger a false greeting. The Pi 5 server then applies the full **15-minute cooldown** and **23:00–07:00 quiet hours** before Alfred speaks.
 
 ---

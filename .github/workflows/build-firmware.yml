@@ -6,7 +6,7 @@ on:
       wake_word:
         description: "ESP-SR WakeNet model (default: wn9_jarvis_tts)"
         required: false
-        default: "wn9_jarvis_tts"
+        default: "custom"
       language:
         description: "UI language code"
         required: false
@@ -30,7 +30,7 @@ jobs:
         shell: bash
         env:
           LANG_CODE: ${{ github.event.inputs.language || 'en-US' }}
-          WAKE_WORD: ${{ github.event.inputs.wake_word || 'wn9_jarvis_tts' }}
+          WAKE_WORD: ${{ github.event.inputs.wake_word || 'custom' }}
           WORK: /tmp/xiaozhi-build
         run: |
           source "$IDF_PATH/export.sh"

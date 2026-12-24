@@ -98,6 +98,60 @@ func extraGeminiTools() []map[string]any {
 					},
 				},
 				{
+					"name":        "ask_smart_ai",
+					"description": "Consult a smarter reasoning model (Groq / ChatGPT API) whenever you are unsure of an answer, need deep reasoning, coding, maths, or complex facts, or when Sir asks you to check with ChatGPT or Groq.",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"question": map[string]any{
+								"type":        "STRING",
+								"description": "The full question to ask the smarter model.",
+							},
+							"context": map[string]any{
+								"type":        "STRING",
+								"description": "Optional brief context from the conversation.",
+							},
+						},
+						"required": []string{"question"},
+					},
+				},
+				{
+					"name":        "talk_to_grok_bot",
+					"description": "Page Alfie's Grok Bot agent when Sir says 'can I talk to Grok Bot' or 'ask Grok Bot to...'. Sends his message directly to Grok Bot.",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"message": map[string]any{
+								"type":        "STRING",
+								"description": "What Sir wants to tell or ask Grok Bot.",
+							},
+							"include_camera_summary": map[string]any{
+								"type":        "BOOLEAN",
+								"description": "Set true if what is visible on the desk camera is relevant.",
+							},
+						},
+						"required": []string{"message"},
+					},
+				},
+				{
+					"name":        "set_sentry_mode",
+					"description": "Enable or disable Sentry Mode on Alfred. When enabled, Alfred watches the desk for faces or movement, reacts aloud if alert_aloud is true, and sends instant alerts to Grok Bot and Home Assistant mobile notifications.",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"enabled": map[string]any{
+								"type":        "BOOLEAN",
+								"description": "true to activate Sentry Mode, false to stand down.",
+							},
+							"alert_aloud": map[string]any{
+								"type":        "BOOLEAN",
+								"description": "Whether Alfred should also speak aloud when triggered (default true).",
+							},
+						},
+						"required": []string{"enabled"},
+					},
+				},
+				{
 					"name":        "look_now",
 					"description": "Look through Alfred's own built-in StackChan desk camera right now to identify objects Alfie is holding up, read text/labels, or inspect hand gestures on the desk.",
 					"parameters": map[string]any{
