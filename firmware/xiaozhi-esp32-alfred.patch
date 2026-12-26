@@ -1,13 +1,122 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index ab6c8a7..f1e9139 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -232,7 +232,7 @@ elseif(CONFIG_BOARD_TYPE_M5STACK_CORE_S3)
+     set(BOARD_DIR "m5stack/core-s3")
+     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
+     set(BUILTIN_ICON_FONT font_material_symbols_20_4)
+-    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
++    set(DEFAULT_EMOJI_COLLECTION otto-gif)
+ elseif(CONFIG_BOARD_TYPE_M5STACK_STICK_S3)
+     set(BOARD_DIR "m5stack/stick-s3")
+     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
+@@ -1115,6 +1115,7 @@ idf_component_register(SRCS ${SOURCES}
+                         bt
+                         fatfs
+                         xiaozhi-fonts
++                        espcoredump  # vinci: crash reports survive the reboot
+                         ${MAIN_PRIV_REQUIRES_EXTRA}
+                     )
+ 
 diff --git a/main/application.cc b/main/application.cc
-index df584d7..a08efcd 100644
+index 31de205..fee840a 100644
 --- a/main/application.cc
 +++ b/main/application.cc
-@@ -720,6 +720,59 @@ void Application::InitializeProtocol() {
-                     Board::GetInstance().OnEmotion(emotion_str.c_str());
+@@ -187,6 +187,16 @@ void Application::Run() {
+     while (true) {
+         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
+ 
++        if (bits & MAIN_EVENT_ERROR) {
++            if (background_open_) {
++                // vinci: a failed background reconnect is not the user's problem
++                background_open_ = false;
++                ESP_LOGW(TAG, "Background connect failed: %s", last_error_message_.c_str());
++                last_error_message_.clear();  // else idle keeps the old status text (WebSocket never calls OnConnected)
++                bits &= ~MAIN_EVENT_ERROR;
++            }
++        }
++
+         if (bits & MAIN_EVENT_ERROR) {
+             if (GetDeviceState() == kDeviceStateNotifying) {
+                 StopNotification();
+@@ -276,6 +286,35 @@ void Application::Run() {
+             auto display = Board::GetInstance().GetDisplay();
+             display->UpdateStatusBar();
+ 
++            // vinci: keep the server channel open while idle so the server can
++            // speak on its own (HA reminders, greetings). Upstream only opens it
++            // on wake word, so after every boot the robot was unreachable.
++            // Backs off up to 10 min while the server is down.
++            if (clock_ticks_ >= keep_open_next_ && GetDeviceState() == kDeviceStateIdle &&
++                protocol_ && !protocol_->IsAudioChannelOpened()) {
++                background_open_ = true;
++                bool ok = (Board::GetInstance().PauseVision(15000), protocol_->OpenAudioChannel());
++                if (ok) background_open_ = false;
++                keep_open_backoff_ = ok ? 30 : std::min(keep_open_backoff_ * 2, 600);
++                keep_open_next_ = clock_ticks_ + keep_open_backoff_;
++                ESP_LOGI(TAG, "Background connect %s", ok ? "ok" : "failed");
++            }
++
++            // vinci: end a conversation when the assistant has not answered for
++            // 20 s of listening. The channel stays open (proactive speech keeps
++            // working); only the mic stops streaming. Neither the server's idle
++            // timeout (raw loudness) nor the device VAD ever saw the office as
++            // quiet, so "no reply" is the signal that holds.
++            if (GetDeviceState() == kDeviceStateListening) {
++                if (++listen_quiet_ >= 20) {
++                    ESP_LOGI(TAG, "No reply for 20 s, leaving listening");
++                    listen_quiet_ = 0;
++                    HandleStopListeningEvent();
++                }
++            } else {
++                listen_quiet_ = 0;
++            }
++
+             // Print debug info every 10 seconds
+             if (clock_ticks_ % 10 == 0) {
+                 SystemInfo::PrintHeapStats();
+@@ -559,6 +598,7 @@ void Application::InitializeProtocol() {
+ 
+     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
++        DismissAlert();  // vinci: WebSocket never calls OnConnected, so clear old errors here
+         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
+             ESP_LOGW(TAG,
+                      "Server sample rate %d does not match device output sample rate %d, "
+@@ -568,11 +608,17 @@ void Application::InitializeProtocol() {
+     });
+ 
+     protocol_->OnAudioChannelClosed([this, &board]() {
++        board.PauseVision(15000);  // vinci: see face_tracker.h Pause()
++        board.SetCameraStream(false, 0);  // alfred v1.4: never stuck streaming after disconnect
+         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+         Schedule([this]() {
+             auto display = Board::GetInstance().GetDisplay();
+             display->SetChatMessage("system", "");
+             SetDeviceState(kDeviceStateIdle);
++            // vinci: the server ends idle conversations by closing the channel;
++            // reconnect quickly so proactive speech has no long blind window.
++            keep_open_next_ = clock_ticks_ + 3;
++            keep_open_backoff_ = 30;
+         });
+     });
+ 
+@@ -672,8 +718,69 @@ void Application::InitializeProtocol() {
+             if (cJSON_IsString(emotion)) {
+                 Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                     display->SetEmotion(emotion_str.c_str());
++                    Board::GetInstance().OnEmotion(emotion_str.c_str());
                  });
              }
 +        } else if (strcmp(type->valuestring, "vision_request") == 0) {
 +            Board::GetInstance().RequestVisionFrame();
++        } else if (strcmp(type->valuestring, "camera_stream") == 0) {
++            auto enabled = cJSON_GetObjectItem(root, "enabled");
++            auto fps = cJSON_GetObjectItem(root, "fps");
++            bool en = cJSON_IsTrue(enabled);
++            int f = cJSON_IsNumber(fps) ? fps->valueint : 3;
++            Board::GetInstance().SetCameraStream(en, f);
 +        } else if (strcmp(type->valuestring, "sentry_mode") == 0) {
 +            auto enabled = cJSON_GetObjectItem(root, "enabled");
 +            bool en = cJSON_IsTrue(enabled);
@@ -45,6 +154,7 @@ index df584d7..a08efcd 100644
 +            if (!text.empty()) {
 +                Schedule([display, text, dur_ms]() {
 +                    display->ShowNotification(text, dur_ms);
++                    display->SetEyeAnimationPaused(true, dur_ms);
 +                });
 +            }
 +        } else if (strcmp(type->valuestring, "grok_bot_picker") == 0) {
@@ -62,7 +172,25 @@ index df584d7..a08efcd 100644
          } else if (strcmp(type->valuestring, "mcp") == 0) {
              auto payload = cJSON_GetObjectItem(root, "payload");
              if (cJSON_IsObject(payload)) {
-@@ -1418,3 +1471,85 @@ void Application::ResetProtocol() {
+@@ -830,7 +937,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
+     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+ 
+     if (!protocol_->IsAudioChannelOpened()) {
+-        if (!protocol_->OpenAudioChannel()) {
++        if (!(Board::GetInstance().PauseVision(15000), protocol_->OpenAudioChannel())) {
+             // Return to idle so the device is not stuck in the connecting
+             // state (not every failure path reports a network error)
+             SetDeviceState(kDeviceStateIdle);
+@@ -966,7 +1073,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+ 
+     if (!protocol_->IsAudioChannelOpened()) {
+-        if (!protocol_->OpenAudioChannel()) {
++        if (!(Board::GetInstance().PauseVision(15000), protocol_->OpenAudioChannel())) {
+             // Return to idle so the device is not stuck in the connecting
+             // state (not every failure path reports a network error), and
+             // wake word detection is re-enabled by the idle state handler.
+@@ -1372,3 +1479,91 @@ void Application::ResetProtocol() {
          protocol_.reset();
      });
  }
@@ -92,14 +220,19 @@ index df584d7..a08efcd 100644
 +    });
 +}
 +
++bool Application::IsServerChannelOpen() const {
++    return protocol_ && protocol_->IsAudioChannelOpened();
++}
++
 +void Application::SendVisionFrame(std::shared_ptr<std::string> b64_jpeg) {
 +    if (!b64_jpeg || b64_jpeg->empty()) return;
-+    Schedule([this, b64_jpeg]() {
-+        if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
-+            return;
-+        }
-+        protocol_->SendVisionFrame(*b64_jpeg);
-+    });
++    // alfred v1.4: send straight from the Core 1 vision task. The WebSocket
++    // client serialises sends with its own mutex, so large base64 frames no
++    // longer queue on (and stall) the priority-10 main task that drives UI.
++    if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
++        return;
++    }
++    protocol_->SendVisionFrame(*b64_jpeg);
 +}
 +
 +void Application::NotifySentryAlert(const std::string& trigger, int faces, float intensity) {
@@ -134,9 +267,10 @@ index df584d7..a08efcd 100644
 +        line = "Alfred Ready\nSay 'Hey Alfred' or hold screen";
 +    }
 +    int dur_ms = (seconds > 0 ? seconds : 6) * 1000;
-+    Schedule([line, dur_ms]() {
-+        Board::GetInstance().GetDisplay()->ShowNotification(line, dur_ms);
-+    });
++    // alfred v1.4: draw right away (display calls take the LVGL lock themselves)
++    auto display = Board::GetInstance().GetDisplay();
++    display->ShowNotification(line, dur_ms);
++    display->SetEyeAnimationPaused(true, dur_ms);
 +}
 +
 +void Application::SelectGrokBot(const std::string& bot_id, const std::string& bot_name) {
@@ -149,10 +283,10 @@ index df584d7..a08efcd 100644
 +    });
 +}
 diff --git a/main/application.h b/main/application.h
-index 5a3310b..c08c335 100644
+index f2b9a00..447031a 100644
 --- a/main/application.h
 +++ b/main/application.h
-@@ -87,6 +87,13 @@ public:
+@@ -87,6 +87,14 @@ public:
       */
      void Alert(const char* status, const char* message, const char* emotion = "", const std::string_view& sound = "");
      void DismissAlert();
@@ -160,13 +294,14 @@ index 5a3310b..c08c335 100644
 +    void NotifyHandWave(const std::string& side, float intensity);
 +    void SendVisionFrame(std::shared_ptr<std::string> b64_jpeg);
 +    bool IsConversationActive() const;
++    bool IsServerChannelOpen() const;
 +    void NotifySentryAlert(const std::string& trigger, int faces, float intensity);
 +    void ShowGlanceOverlay(int seconds = 6);
 +    void SelectGrokBot(const std::string& bot_id, const std::string& bot_name);
  
      void AbortSpeaking(AbortReason reason);
  
-@@ -131,6 +138,10 @@ private:
+@@ -131,6 +139,10 @@ private:
      ~Application();
  
      std::mutex mutex_;
@@ -177,6 +312,62 @@ index 5a3310b..c08c335 100644
      std::deque<std::function<void()>> main_tasks_;
      std::unique_ptr<Protocol> protocol_;
      EventGroupHandle_t event_group_ = nullptr;
+@@ -152,6 +164,11 @@ private:
+     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+     int clock_ticks_ = 0;
++    // vinci: keep the server channel open while idle (see clock tick)
++    int keep_open_next_ = 0;
++    int keep_open_backoff_ = 30;
++    bool background_open_ = false;
++    int listen_quiet_ = 0;  // vinci: seconds in listening without a reply
+     TaskHandle_t activation_task_handle_ = nullptr;
+ 
+ 
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index 7f7582b..3b74951 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -161,13 +161,14 @@ void AudioService::Start() {
+ #endif
+ 
+     /* Start the opus codec task */
+-    xTaskCreate(
++    // vinci: core 0, away from the face detector's PIE use on core 1.
++    xTaskCreatePinnedToCore(
+         [](void* arg) {
+             AudioService* audio_service = (AudioService*)arg;
+             audio_service->OpusCodecTask();
+             vTaskDelete(NULL);
+         },
+-        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
++        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_, 0);
+ }
+ 
+ void AudioService::Stop() {
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+index 3823d10..b13b032 100644
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -219,14 +219,16 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+         return false;
+     }
+ 
+-    processing_task_ = xTaskCreateStatic(
++    // vinci: pinned to core 0. esp-sr and the face detector (esp-dl, core 1)
++    // both use the PIE vector unit; sharing a core crashed the detector.
++    processing_task_ = xTaskCreateStaticPinnedToCore(
+         [](void* arg) {
+             auto* engine = static_cast<AfeAudioEngine*>(arg);
+             engine->ProcessingTask();
+             vTaskDelete(nullptr);
+         },
+         "audio_afe", kProcessingTaskStackSize, this, 3, processing_task_stack_,
+-        processing_task_buffer_);
++        processing_task_buffer_, 0);
+     if (processing_task_ == nullptr) {
+         ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
+                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
 diff --git a/main/audio/wake_words/custom_wake_word.cc b/main/audio/wake_words/custom_wake_word.cc
 index 681d02c..f1e3952 100644
 --- a/main/audio/wake_words/custom_wake_word.cc
@@ -193,29 +384,106 @@ index 681d02c..f1e3952 100644
      for (int i = 0; i < commands_.size(); i++) {
          esp_mn_commands_add(i + 1, commands_[i].command.c_str());
 diff --git a/main/boards/common/board.h b/main/boards/common/board.h
-index 40a1953..d44f1ec 100644
+index 19d3f2f..23d8fe4 100644
 --- a/main/boards/common/board.h
 +++ b/main/boards/common/board.h
-@@ -84,6 +84,9 @@ public:
+@@ -82,6 +82,12 @@ public:
+     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;
+     virtual std::string GetBoardJson() = 0;
      virtual std::string GetDeviceStatusJson() = 0;
-     virtual void OnEmotion(const char* emotion) { (void)emotion; }  // vinci: head gestures
-     virtual void PauseVision(int ms) { (void)ms; }  // vinci: see application.cc
++    virtual void OnEmotion(const char* emotion) { (void)emotion; }  // vinci: head gestures
++    virtual void PauseVision(int ms) { (void)ms; }  // vinci: see application.cc
 +    virtual void RequestVisionFrame() {}            // alfred: on-demand snapshot
 +    virtual void SetSentryMode(bool enabled) { (void)enabled; }  // alfred: sentry mode
 +    virtual void SetMusicMood(bool playing) { (void)playing; }   // alfred: music mood bob
++    virtual void SetCameraStream(bool enabled, int fps) { (void)enabled; (void)fps; }  // alfred v1.4: HA camera stream
  };
  
  #define DECLARE_BOARD(BOARD_CLASS_NAME) \
+diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
+index 2f31a49..839a644 100644
+--- a/main/boards/common/esp_video.cc
++++ b/main/boards/common/esp_video.cc
+@@ -411,7 +411,29 @@ void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
+     explain_token_ = token;
+ }
+ 
++bool EspVideo::Peek(const std::function<void(const uint8_t*, int, int, uint32_t)>& fn) {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (!streaming_on_ || video_fd_ < 0) {
++        return false;
++    }
++    // Drop the oldest queued frame, it may be seconds old.
++    for (int i = 0; i < 2; i++) {
++        struct v4l2_buffer buf = {};
++        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
++        buf.memory = V4L2_MEMORY_MMAP;
++        if (ioctl(video_fd_, VIDIOC_DQBUF, &buf) != 0) {
++            return false;
++        }
++        if (i == 1) {
++            fn((const uint8_t*)mmap_buffers_[buf.index].start, frame_.width, frame_.height, sensor_format_);
++        }
++        ioctl(video_fd_, VIDIOC_QBUF, &buf);
++    }
++    return true;
++}
++
+ bool EspVideo::Capture() {
++    std::lock_guard<std::mutex> lock(mu_);
+     if (encoder_thread_.joinable()) {
+         encoder_thread_.join();
+     }
+diff --git a/main/boards/common/esp_video.h b/main/boards/common/esp_video.h
+index f36d26a..4803f8f 100644
+--- a/main/boards/common/esp_video.h
++++ b/main/boards/common/esp_video.h
+@@ -2,7 +2,9 @@
+ #include "sdkconfig.h"
+ 
+ #include <lvgl.h>
++#include <functional>
+ #include <memory>
++#include <mutex>
+ #include <thread>
+ #include <vector>
+ 
+@@ -42,6 +44,7 @@ private:
+     std::string explain_url_;
+     std::string explain_token_;
+     std::thread encoder_thread_;
++    std::mutex mu_;  // vinci: Capture() and Peek() share the V4L2 queue
+ 
+ public:
+     EspVideo(const esp_video_init_config_t& config);
+@@ -49,6 +52,8 @@ public:
+ 
+     virtual void SetExplainUrl(const std::string& url, const std::string& token);
+     virtual bool Capture();
++    // vinci: run fn on a fresh raw frame (sensor format) without copying it.
++    bool Peek(const std::function<void(const uint8_t*, int, int, uint32_t)>& fn);
+     // 翻转控制函数
+     virtual bool SetHMirror(bool enabled) override;
+     virtual bool SetVFlip(bool enabled) override;
 diff --git a/main/boards/m5stack/core-s3/config.json b/main/boards/m5stack/core-s3/config.json
-index 230e7d6..1e2227c 100644
+index 0180483..f0a5a48 100644
 --- a/main/boards/m5stack/core-s3/config.json
 +++ b/main/boards/m5stack/core-s3/config.json
-@@ -22,7 +22,18 @@
-                 "CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=16",
-                 "CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y",
-                 "CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y",
--                "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y"
-+                "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y",
+@@ -13,8 +13,28 @@
+                 "CONFIG_SPIRAM_MODE_QUAD=y",
+                 "CONFIG_CAMERA_GC0308=y",
+                 "CONFIG_CAMERA_GC0308_AUTO_DETECT_DVP_INTERFACE_SENSOR=y",
+-                "CONFIG_CAMERA_GC0308_DVP_YUV422_320X240_20FPS=y"
++                "CONFIG_CAMERA_GC0308_DVP_YUV422_320X240_20FPS=y",
++                "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/16m_vinci.csv\"",
++                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
++                "CONFIG_ESP_CONSOLE_UART_DEFAULT=n",
++                "CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y",
++                "CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y",
++                "CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=16",
++                "CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y",
++                "CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y",
++                "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y",
 +                "CONFIG_WAKE_WORD_DISABLED=n",
 +                "CONFIG_USE_ESP_WAKE_WORD=n",
 +                "CONFIG_USE_AFE_WAKE_WORD=n",
@@ -230,89 +498,109 @@ index 230e7d6..1e2227c 100644
              ]
          }
      ]
+-}
++}
+\ No newline at end of file
 diff --git a/main/boards/m5stack/core-s3/face_tracker.h b/main/boards/m5stack/core-s3/face_tracker.h
-index 8920346..7f20be9 100755
---- a/main/boards/m5stack/core-s3/face_tracker.h
+new file mode 100755
+index 0000000..3edfa91
+--- /dev/null
 +++ b/main/boards/m5stack/core-s3/face_tracker.h
-@@ -1,11 +1,9 @@
--// vinci: find the nearest face in the camera and hand it to HeadMotion.
+@@ -0,0 +1,330 @@
 +// alfred: face tracking + lightweight hand-wave detection + PSRAM-safe vision snapshots.
- //
- // esp-dl's MSR+MNP face detector (espressif/human_face_detect, model in flash
--// rodata). The camera streams YUV422 320x240; we convert to RGB888 ourselves
--// since that is the detector's well-trodden input.
--//
--// ponytail: fixed ~5 fps, largest box wins. Add identity (face recognition)
--// only if "look at the owner, not at visitors" ever matters.
++//
++// esp-dl's MSR+MNP face detector (espressif/human_face_detect, model in flash
 +// rodata). The camera streams YUV422 320x240; we convert to RGB888 in PSRAM.
 +// Motion/wave detection uses a tiny 16x12 luma grid (192 bytes) so internal
 +// SRAM usage stays flat. Vision snapshots encode to QVGA JPEG and base64 in PSRAM.
- #pragma once
- 
- #include <esp_heap_caps.h>
-@@ -16,11 +14,18 @@
- 
- #include <algorithm>
- #include <atomic>
++#pragma once
++
++#include <esp_heap_caps.h>
++#include <esp_log.h>
++#include <esp_system.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++
++#include <algorithm>
++#include <atomic>
 +#include <cmath>
 +#include <cstdlib>
 +#include <cstring>
 +#include <memory>
 +#include <string>
- 
++
 +#include "application.h"
- #include "board.h"
- #include "esp_video.h"
- #include "head_motion.h"
- #include "human_face_detect.hpp"
++#include "board.h"
++#include "esp_video.h"
++#include "head_motion.h"
++#include "human_face_detect.hpp"
 +#include "jpg/image_to_jpeg.h"
- 
- class FaceTracker {
- public:
-@@ -34,22 +39,35 @@ public:
-     }
- 
-     // The esp-dl TIE728 kernels crashed (IllegalInstruction, Core 1) while the
--    // server channel was connecting; the crash rate tracked the reconnect
--    // rate. No upstream fix known, so detection simply sits out
--    // every connect / disconnect.
++
++class FaceTracker {
++public:
++    void Start(EspVideo* cam, HeadMotion* head) {
++        cam_ = cam;
++        head_ = head;
++        if (xTaskCreatePinnedToCore([](void* p) { static_cast<FaceTracker*>(p)->Loop(); },
++                                    "face", 12288, this, 1, nullptr, 1) != pdPASS) {
++            ESP_LOGE(kTag, "task create failed");
++        }
++    }
++
++    // The esp-dl TIE728 kernels crashed (IllegalInstruction, Core 1) while the
 +    // server channel was connecting; detection sits out every connect / disconnect.
-     void Pause(int ms) { pause_until_ = esp_timer_get_time() / 1000 + ms; }
- 
++    void Pause(int ms) { pause_until_ = esp_timer_get_time() / 1000 + ms; }
++
 +    // Request an immediate vision frame on the next camera tick (used by server vision_request or hand_wave).
 +    void RequestVisionFrame() { vision_requested_.store(true); }
 +    void SetSentryMode(bool en) { sentry_mode_.store(en); }
 +
- private:
-     static constexpr const char* kTag = "FaceTracker";
++    // alfred v1.4: Home Assistant live view. While enabled, push a light QVGA JPEG
++    // every ~1/fps s. Runs here on Core 1, so JPEG + base64 never block Core 0 UI.
++    void SetCameraStream(bool en, int fps) {
++        if (fps < 1) fps = 3;
++        if (fps > 5) fps = 5;
++        stream_interval_ms_.store(en ? std::max(200, 1000 / fps + 30) : 360);
++        camera_stream_.store(en);
++    }
++
++private:
++    static constexpr const char* kTag = "FaceTracker";
 +    static constexpr int kGridW = 16;
 +    static constexpr int kGridH = 12;
 +    static constexpr int kGridN = kGridW * kGridH;  // 192 bytes!
 +
-     EspVideo* cam_ = nullptr;
-     HeadMotion* head_ = nullptr;
-     uint8_t* rgb_ = nullptr;
-     int w_ = 0, h_ = 0;
-     std::atomic<int64_t> pause_until_{0};
++    EspVideo* cam_ = nullptr;
++    HeadMotion* head_ = nullptr;
++    uint8_t* rgb_ = nullptr;
++    int w_ = 0, h_ = 0;
++    std::atomic<int64_t> pause_until_{0};
 +    std::atomic<bool> vision_requested_{false};
 +    std::atomic<bool> sentry_mode_{false};
++    std::atomic<bool> camera_stream_{false};
++    std::atomic<int> stream_interval_ms_{360};
 +
 +    uint8_t prev_grid_[kGridN] = {};
 +    uint8_t cur_grid_[kGridN] = {};
 +    bool has_prev_grid_ = false;
 +    int64_t motion_times_[4] = {};
 +    int motion_count_ = 0;
- 
-     static uint8_t Clip(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
- 
--    // Packed 4:2:2 -> RGB888. y0/y1/u/v are byte offsets inside a 4-byte pair.
-     void Convert(const uint8_t* src, int w, int h, uint32_t fmt) {
-         int y0 = 0, u = 1, y1 = 2, v = 3;                    // YUYV
-         if (fmt == V4L2_PIX_FMT_UYVY) { u = 0; y0 = 1; v = 2; y1 = 3; }
-@@ -63,28 +81,138 @@ private:
-         }
-     }
- 
++
++    static uint8_t Clip(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
++
++    void Convert(const uint8_t* src, int w, int h, uint32_t fmt) {
++        int y0 = 0, u = 1, y1 = 2, v = 3;                    // YUYV
++        if (fmt == V4L2_PIX_FMT_UYVY) { u = 0; y0 = 1; v = 2; y1 = 3; }
++        uint8_t* d = rgb_;
++        for (int i = 0; i < w * h / 2; i++, src += 4) {
++            int U = src[u] - 128, V = src[v] - 128;
++            int dr = (359 * V) >> 8, dg = (88 * U + 183 * V) >> 8, db = (454 * U) >> 8;
++            for (int Y : {src[y0], src[y1]}) {
++                *d++ = Clip(Y + dr); *d++ = Clip(Y - dg); *d++ = Clip(Y + db);
++            }
++        }
++    }
++
 +    void ComputeLumaGrid() {
 +        const int cell_w = w_ / kGridW;
 +        const int cell_h = h_ / kGridH;
@@ -384,19 +672,22 @@ index 8920346..7f20be9 100755
 +
 +    // Encode current PSRAM rgb_ frame to low-medium quality QVGA JPEG + base64 in PSRAM
 +    // so internal SRAM stays untouched.
-+    void SendSnapshot() {
++    void SendSnapshot() { SendSnapshotQ(32, 24576); }
++
++    void SendSnapshotQ(int quality, size_t max_len) {
 +        if (!rgb_ || w_ <= 0 || h_ <= 0) return;
 +        uint8_t* jpg_buf = nullptr;
 +        size_t jpg_len = 0;
 +        if (!image_to_jpeg(rgb_, (size_t)w_ * h_ * 3, (uint16_t)w_, (uint16_t)h_,
-+                           V4L2_PIX_FMT_RGB24, 32, &jpg_buf, &jpg_len) ||
++                           V4L2_PIX_FMT_RGB24, quality, &jpg_buf, &jpg_len) ||
 +            !jpg_buf || jpg_len == 0) {
 +            if (jpg_buf) free(jpg_buf);
 +            return;
 +        }
-+        // Cap sanity at 24 KB to avoid saturating Wi-Fi / WebSocket buffers
-+        if (jpg_len > 24576) {
++        // Cap sanity to avoid saturating Wi-Fi / WebSocket buffers
++        if (jpg_len > max_len) {
 +            free(jpg_buf);
++            if (quality > 18) SendSnapshotQ(quality - 8, max_len);  // retry smaller (stream frames)
 +            return;
 +        }
 +
@@ -420,44 +711,55 @@ index 8920346..7f20be9 100755
 +        Application::GetInstance().SendVisionFrame(std::move(b64));
 +    }
 +
-     void Loop() {
-         vTaskDelay(pdMS_TO_TICKS(5000));  // let audio/network come up first
--        // Logged here, 5 s in, so the USB console has re-attached after a reset.
-         ESP_LOGW(kTag, "last reset reason: %d (1=poweron 3=sw 4=panic 5/6/7=wdt 9=brownout)",
-                  (int)esp_reset_reason());
-         HumanFaceDetect detector;
--        // The camera looks up at the user from desk height; at the default
--        // 0.5 the first stage (MSR) caught ~7% of frames, at 0.25/0.3 ~81%
--        // (A/B on the device), with final scores still ~0.9-1.0.
-         detector.set_score_thr(0.25f, 0);
-         detector.set_score_thr(0.3f, 1);
-         bool warned = false;
-         int64_t last_log = 0;
-         int64_t last_rr_log = 0;
++    void Loop() {
++        vTaskDelay(pdMS_TO_TICKS(5000));  // let audio/network come up first
++        ESP_LOGW(kTag, "last reset reason: %d (1=poweron 3=sw 4=panic 5/6/7=wdt 9=brownout)",
++                 (int)esp_reset_reason());
++        HumanFaceDetect detector;
++        detector.set_score_thr(0.25f, 0);
++        detector.set_score_thr(0.3f, 1);
++        bool warned = false;
++        int64_t last_log = 0;
++        int64_t last_rr_log = 0;
 +        int64_t last_face_ms = 0;
 +        int64_t last_arrival_ms = 0;
 +        int64_t last_wave_ms = 0;
 +        int64_t last_vision_ms = 0;
++        int64_t last_stream_ms = 0;
 +        int64_t last_sentry_alert_ms = 0;
 +        int consecutive_faces = 0;
 +        bool was_absent = true;
-         while (true) {
-             vTaskDelay(pdMS_TO_TICKS(150));
-             if (esp_timer_get_time() / 1000 < pause_until_) {
--                head_->KeepGaze();  // hold the current look instead of searching
++        while (true) {
++            vTaskDelay(pdMS_TO_TICKS(camera_stream_.load() ? 60 : 150));
++            if (esp_timer_get_time() / 1000 < pause_until_) {
 +                head_->KeepGaze();
-                 continue;
-             }
-             int64_t tick = esp_timer_get_time() / 1000;
--            if (tick - last_rr_log > 30000) {  // repeat: a late-attaching console still sees it
++                continue;
++            }
++            int64_t tick = esp_timer_get_time() / 1000;
 +            if (tick - last_rr_log > 30000) {
-                 int level = 0;
-                 bool charging = false, discharging = false;
-                 Board::GetInstance().GetBatteryLevel(level, charging, discharging);
-@@ -108,9 +236,47 @@ private:
-             });
-             if (!ok || !rgb_ || warned) continue;
- 
++                int level = 0;
++                bool charging = false, discharging = false;
++                Board::GetInstance().GetBatteryLevel(level, charging, discharging);
++                ESP_LOGW(kTag, "last reset reason: %d, up %lld s, battery %d%% charging=%d discharging=%d",
++                         (int)esp_reset_reason(), tick / 1000, level, charging, discharging);
++                last_rr_log = tick;
++            }
++            bool ok = cam_->Peek([&](const uint8_t* p, int w, int h, uint32_t fmt) {
++                if (fmt != V4L2_PIX_FMT_YUYV && fmt != V4L2_PIX_FMT_UYVY &&
++                    fmt != V4L2_PIX_FMT_YUV422P) {
++                    if (!warned) ESP_LOGE(kTag, "unsupported camera format 0x%08lx", fmt);
++                    warned = true;
++                    return;
++                }
++                if (!rgb_) {
++                    rgb_ = (uint8_t*)heap_caps_malloc(w * h * 3, MALLOC_CAP_SPIRAM);
++                    w_ = w; h_ = h;
++                    ESP_LOGI(kTag, "tracking on %dx%d fmt 0x%08lx", w, h, fmt);
++                }
++                if (rgb_ && w == w_ && h == h_) Convert(p, w, h, fmt);
++            });
++            if (!ok || !rgb_ || warned) continue;
++
 +            int64_t now_ms = esp_timer_get_time() / 1000;
 +
 +            // 1. Lightweight hand-wave / movement detection
@@ -487,10 +789,20 @@ index 8920346..7f20be9 100755
 +                last_vision_ms = now_ms;
 +            }
 +
++            // 2b. alfred v1.4: HA camera stream (only while someone is watching)
++            if (camera_stream_.load()) {
++                auto& app = Application::GetInstance();
++                if (!app.IsServerChannelOpen()) {
++                    camera_stream_.store(false);  // never keep streaming on a dead link
++                } else if (now_ms - last_stream_ms >= stream_interval_ms_.load()) {
++                    last_stream_ms = now_ms;
++                    if (!want_vision) SendSnapshotQ(26, 16384);
++                }
++            }
++
 +            // 3. Real-time face tracking + desk-arrival detection
-             dl::image::img_t img = {rgb_, (uint16_t)w_, (uint16_t)h_, dl::image::DL_IMAGE_PIX_TYPE_RGB888};
-             auto& faces = detector.run(img);
--            if (faces.empty()) continue;
++            dl::image::img_t img = {rgb_, (uint16_t)w_, (uint16_t)h_, dl::image::DL_IMAGE_PIX_TYPE_RGB888};
++            auto& faces = detector.run(img);
 +            if (faces.empty()) {
 +                consecutive_faces = 0;
 +                if (last_face_ms > 0 && (now_ms - last_face_ms) >= 30000) {
@@ -500,15 +812,13 @@ index 8920346..7f20be9 100755
 +            }
 +            last_face_ms = now_ms;
 +            consecutive_faces++;
-             auto best = std::max_element(faces.begin(), faces.end(), [](auto& a, auto& b) {
-                 return (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]) <
-                        (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]);
-@@ -118,10 +284,20 @@ private:
-             float dx = (best->box[0] + best->box[2]) / (float)w_ - 1.0f;
-             float dy = (best->box[1] + best->box[3]) / (float)h_ - 1.0f;
-             head_->SeeFace(dx, dy);
--            int64_t now = esp_timer_get_time() / 1000;
--            if (now - last_log > 5000) {  // enough to calibrate signs, not spam
++            auto best = std::max_element(faces.begin(), faces.end(), [](auto& a, auto& b) {
++                return (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]) <
++                       (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]);
++            });
++            float dx = (best->box[0] + best->box[2]) / (float)w_ - 1.0f;
++            float dy = (best->box[1] + best->box[3]) / (float)h_ - 1.0f;
++            head_->SeeFace(dx, dy);
 +            if (sentry_mode_.load()) {
 +                if (consecutive_faces >= 2 && (now_ms - last_sentry_alert_ms) >= 30000) {
 +                    last_sentry_alert_ms = now_ms;
@@ -521,20 +831,139 @@ index 8920346..7f20be9 100755
 +                Application::GetInstance().NotifyDeskArrival((int)faces.size(), best->score);
 +            }
 +            if (now_ms - last_log > 5000) {
-                 ESP_LOGI(kTag, "face dx=%.2f dy=%.2f score=%.2f yaw=%.1f pitch=%.1f", dx, dy, best->score, head_->Yaw(), head_->Pitch());
--                last_log = now;
++                ESP_LOGI(kTag, "face dx=%.2f dy=%.2f score=%.2f yaw=%.1f pitch=%.1f", dx, dy, best->score, head_->Yaw(), head_->Pitch());
 +                last_log = now_ms;
-             }
-         }
-     }
++            }
++        }
++    }
++};
 diff --git a/main/boards/m5stack/core-s3/head_motion.h b/main/boards/m5stack/core-s3/head_motion.h
-index c69e61f..36e1318 100755
---- a/main/boards/m5stack/core-s3/head_motion.h
+new file mode 100755
+index 0000000..36e1318
+--- /dev/null
 +++ b/main/boards/m5stack/core-s3/head_motion.h
-@@ -119,9 +119,42 @@ public:
-         if (NowMs() - face_ms_ < kFaceMemoryMs) face_ms_ = NowMs();
-     }
- 
+@@ -0,0 +1,345 @@
++// vinci: calm head motion for the StackChan servos.
++//
++// Hardware (from m5stack/StackChan-BSP): two Feetech SCS0009 on UART1, 1 Mbaud,
++// TX GPIO6 / RX GPIO7, ID 1 = yaw, ID 2 = pitch. Servo power (VM EN) is pin 0
++// of the PY32 IO expander at 0x6F. Zero positions live in NVS "servo"
++// (zero_pos_1 / zero_pos_2), written by the stock firmware's calibration.
++//
++// One follower moves the head: a critically damped spring with a speed and an
++// acceleration cap, stepped at 50 Hz. Whoever sets the target (face, gesture,
++// idle), the motion can't come out jerky and never overshoots.
++#pragma once
++
++#include <driver/i2c_master.h>
++#include <driver/uart.h>
++#include <esp_log.h>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <deque>
++#include <mutex>
++#include <string>
++
++#include "application.h"
++#include "settings.h"
++
++class HeadMotion {
++public:
++    // Calibration knobs. Pitch: 0 = level, positive = up (stock limit 0..90).
++    static constexpr float kMaxDegPerSec = 25.0f;   // the "not nervous" knob
++    static constexpr float kMaxDegPerSec2 = 80.0f;  // gentle take-off
++    static constexpr float kOmega = 4.0f;           // settle time ~1.5 s
++    static constexpr float kYawMax = 70.0f, kPitchMax = 65.0f;
++    // Face tracking: flip a sign if the head turns away from you.
++    static constexpr float kTrackSignX = -1.0f, kTrackSignY = 1.0f;  // camera image is mirrored
++    static constexpr float kHalfFovX = 25.0f, kHalfFovY = 19.0f, kTrackGain = 0.6f;
++
++    void Start(i2c_master_bus_handle_t bus) {
++        EnableServoPower(bus);
++
++        uart_config_t cfg = {};
++        cfg.baud_rate = 1000000;
++        cfg.data_bits = UART_DATA_8_BITS;
++        cfg.parity = UART_PARITY_DISABLE;
++        cfg.stop_bits = UART_STOP_BITS_1;
++        cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
++        cfg.source_clk = UART_SCLK_DEFAULT;
++        ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, 256, 256, 0, nullptr, 0));
++        ESP_ERROR_CHECK(uart_param_config(UART_NUM_1, &cfg));
++        ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, 6, 7, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
++
++        Settings s("servo", false);
++        zero_[0] = s.GetInt("zero_pos_1", 460);
++        zero_[1] = s.GetInt("zero_pos_2", 620);
++        ESP_LOGI(kTag, "zero yaw=%d pitch=%d", zero_[0], zero_[1]);
++
++        // Torque off then on: clears a latched overload (error bit 0x20),
++        // which leaves the servo limp at protection torque.
++        for (uint8_t id = 1; id <= 2; id++) {
++            uint8_t off = 0, on = 1;
++            Write(id, 40, &off, 1);
++            vTaskDelay(pdMS_TO_TICKS(20));
++            Write(id, 40, &on, 1);
++        }
++        // Start pose is unknown, so let the servo glide to centre over 1.5 s.
++        Send(0, 0, 1500);
++        gesture_ = {{0, 55, 1000}, {0, 45, 0}};  // wake-up stretch, also a pitch self-test
++        // Core 0: core 1 belongs to face detection alone (see face_tracker.h).
++        xTaskCreatePinnedToCore([](void* p) { static_cast<HeadMotion*>(p)->Loop(); },
++                                "head", 4096, this, 2, nullptr, 0);
++    }
++
++    // Called from Application when the server sends an emotion.
++    void OnEmotion(const std::string& e) {
++        std::lock_guard<std::mutex> lock(mu_);
++        float y = pos_[0];
++        std::deque<Key> g;
++        if (e == "happy" || e == "laughing" || e == "funny" || e == "loving" || e == "kissy") {
++            float p = pos_[1];
++            g = {{y, p + 6, 0}, {y, p, 0}, {y, p + 4, 0}, {y, p, 1500}};  // gentle nod
++        } else if (e == "sad" || e == "crying" || e == "sleepy") {
++            g = {{y * 0.5f, 25, 4000}};                                  // head down
++        } else if (e == "surprised" || e == "shocked") {
++            g = {{y, 58, 2000}};                                       // head up
++        } else if (e == "thinking" || e == "confused") {
++            g = {{y + 14, 55, 3000}};                                  // look aside, up
++        } else if (e == "angry") {
++            g = {{y - 8, 42, 0}, {y + 8, 42, 0}, {y, 42, 1500}};          // slow shake
++        }
++        if (g.empty()) return;
++        gesture_ = std::move(g);
++        arrived_ms_ = -1;
++    }
++
++    // Face centre from the camera, -1..1 in image coords (x right, y down).
++    // The camera sits in the head, so this is an error to correct, not an
++    // absolute position.
++    void SeeFace(float dx, float dy) {
++        std::lock_guard<std::mutex> lock(mu_);
++        // Deadband: small offsets are "looking at you" already; chasing them
++        // is exactly the nervous twitching we don't want.
++        if (std::fabs(dx) > 0.12f) face_[0] = pos_[0] + kTrackSignX * dx * kHalfFovX * kTrackGain;
++        if (std::fabs(dy) > 0.15f) face_[1] = pos_[1] - kTrackSignY * dy * kHalfFovY * kTrackGain;
++        face_ms_ = NowMs();
++        seen_[0] = pos_[0]; seen_[1] = pos_[1];
++        seen_ms_ = face_ms_;
++        // Slow average of where faces are seen = where the user usually sits.
++        // ~2.5 detections/s, so 0.01 means roughly a 40 s memory.
++        home_[0] += 0.01f * (pos_[0] - home_[0]);
++        home_[1] += 0.01f * (pos_[1] - home_[1]);
++    }
++
++    // While detection is paused: if a face is being tracked, keep it "seen".
++    void KeepGaze() {
++        std::lock_guard<std::mutex> lock(mu_);
++        if (NowMs() - face_ms_ < kFaceMemoryMs) face_ms_ = NowMs();
++    }
++
 +    void SetMusicMood(bool playing) {
 +        std::lock_guard<std::mutex> lock(mu_);
 +        music_mood_ = playing;
@@ -549,9 +978,9 @@ index c69e61f..36e1318 100755
 +        }
 +    }
 +
-     float Yaw() const { return pos_[0]; }
-     float Pitch() const { return pos_[1]; }
- 
++    float Yaw() const { return pos_[0]; }
++    float Pitch() const { return pos_[1]; }
++
 +    // True while servos are actively slewing (used by FaceTracker to ignore self-motion).
 +    bool IsMoving() const {
 +        return std::fabs(vel_[0]) > 4.0f || std::fabs(vel_[1]) > 4.0f;
@@ -571,50 +1000,226 @@ index c69e61f..36e1318 100755
 +        arrived_ms_ = -1;
 +    }
 +
- private:
-     struct Key { float yaw, pitch; int hold_ms; };
-     static constexpr const char* kTag = "HeadMotion";
-@@ -142,6 +175,10 @@ private:
-     float home_[2] = {0, 40};      // learned usual seat of the user
-     int64_t seen_ms_ = -1000000;
-     int search_step_ = -1;         // -1: not searching
++private:
++    struct Key { float yaw, pitch; int hold_ms; };
++    static constexpr const char* kTag = "HeadMotion";
++    static constexpr int kTickMs = 20;
++    static constexpr int kFaceMemoryMs = 4000;  // bridge detector misses, then search
++    static constexpr int kSearchDwellMs = 2000;  // still time per search pose
++    // One search pass, yaw offsets around where a face was last seen: near
++    // first, then outwards. ~25 s; afterwards the head rests instead of
++    // searching all night in an empty office.
++    static constexpr float kSearch[] = {0, -20, 20, -40, 40, -60, 60};
++    static constexpr int kSearchSteps = sizeof(kSearch) / sizeof(kSearch[0]);
++
++    int zero_[2] = {460, 620};
++    float pos_[2] = {0, 0}, vel_[2] = {0, 0}, target_[2] = {0, 0};
++    float face_[2] = {0, 45};
++    int64_t face_ms_ = -100000;
++    float seen_[2] = {0, 45};      // pose where a face was last in view
++    float home_[2] = {0, 40};      // learned usual seat of the user
++    int64_t seen_ms_ = -1000000;
++    int search_step_ = -1;         // -1: not searching
 +    bool sentry_mode_ = false;
 +    bool music_mood_ = false;
 +    int64_t last_sentry_scan_ms_ = 0;
 +    float sentry_dir_ = 1.0f;
-     std::deque<Key> gesture_;
-     int64_t arrived_ms_ = -1;
-     std::mutex mu_;
-@@ -194,7 +231,12 @@ private:
-                     // speech on arrival): one search pass.
-                     tracking = false;
-                     StartSearch();
--                } else if (search_step_ >= 0) {
++    std::deque<Key> gesture_;
++    int64_t arrived_ms_ = -1;
++    std::mutex mu_;
++
++    static int64_t NowMs() { return esp_timer_get_time() / 1000; }
++    void StartSearch() {
++        ESP_LOGI(kTag, "search around yaw %.0f", seen_[0]);
++        search_step_ = 0;
++        arrived_ms_ = -1;
++    }
++
++    // Every target goes through here: an unclamped target (search offset past
++    // kYawMax) never counts as "arrived" and froze the search at the edge.
++    void SetTarget(float yaw, float pitch) {
++        target_[0] = std::clamp(yaw, -kYawMax, kYawMax);
++        target_[1] = std::clamp(pitch, 0.0f, kPitchMax);
++    }
++
++    bool Arrived() const {
++        return std::fabs(target_[0] - pos_[0]) < 0.5f && std::fabs(target_[1] - pos_[1]) < 0.5f &&
++               std::fabs(vel_[0]) < 2 && std::fabs(vel_[1]) < 2;
++    }
++
++    void Loop() {
++        vTaskDelay(pdMS_TO_TICKS(1600));  // centring glide from Start()
++        DeviceState last = kDeviceStateUnknown;
++        bool tracking = false;
++        StartSearch();  // look for someone right after boot
++        while (true) {
++            int64_t now = NowMs();
++            DeviceState st = Application::GetInstance().GetDeviceState();
++            {
++                std::lock_guard<std::mutex> lock(mu_);
++                if (!gesture_.empty()) {
++                    // Gestures win; step through keys once each is reached and held.
++                    const Key& k = gesture_.front();
++                    SetTarget(k.yaw, k.pitch);
++                    if (Arrived()) {
++                        if (arrived_ms_ < 0) arrived_ms_ = now;
++                        if (now - arrived_ms_ >= k.hold_ms) { gesture_.pop_front(); arrived_ms_ = -1; }
++                    }
++                } else if (now - face_ms_ < kFaceMemoryMs) {
++                    SetTarget(face_[0], face_[1]);
++                    if (!tracking) ESP_LOGI(kTag, "found face at yaw %.0f pitch %.0f", pos_[0], pos_[1]);
++                    tracking = true;
++                    search_step_ = -1;
++                } else if (tracking || (last != st && (st == kDeviceStateListening ||
++                                                      st == kDeviceStateSpeaking))) {
++                    // Just lost the face, or someone talks (wake word, proactive
++                    // speech on arrival): one search pass.
++                    tracking = false;
++                    StartSearch();
 +                } else if (sentry_mode_ && NowMs() - face_ms_ > 3000 && NowMs() - last_sentry_scan_ms_ > 6500) {
 +            last_sentry_scan_ms_ = NowMs();
 +            sentry_dir_ = -sentry_dir_;
 +            gesture_ = {{sentry_dir_ * 38.0f, 44.0f, 1800}};
 +            arrived_ms_ = -1;
 +        } else if (search_step_ >= 0) {
-                     SetTarget(seen_[0] + kSearch[search_step_], seen_[1]);
-                     if (Arrived()) {
-                         if (arrived_ms_ < 0) arrived_ms_ = now;
-@@ -207,6 +249,10 @@ private:
-                             }
-                         }
-                     }
++                    SetTarget(seen_[0] + kSearch[search_step_], seen_[1]);
++                    if (Arrived()) {
++                        if (arrived_ms_ < 0) arrived_ms_ = now;
++                        if (now - arrived_ms_ >= kSearchDwellMs) {
++                            arrived_ms_ = -1;
++                            ESP_LOGI(kTag, "search step %d yaw %.0f: nobody", search_step_, pos_[0]);
++                            if (++search_step_ == kSearchSteps) {
++                                search_step_ = -1;  // nobody found: rest facing the usual seat
++                                SetTarget(home_[0], home_[1]);
++                            }
++                        }
++                    }
 +                } else if (music_mood_ && !sentry_mode_ && st == kDeviceStateIdle) {
 +                    // Gentle rhythmic head bob while music is playing and Alfred is idle
 +                    float t = now / 1000.0f;
 +                    SetTarget(home_[0] + 6.0f * std::sin(t * 2.2f), home_[1] + 4.5f * std::sin(t * 4.4f));
-                 }
-                 // otherwise: rest, target stays put
-                 face_[0] = std::clamp(face_[0], -kYawMax, kYawMax);
++                }
++                // otherwise: rest, target stays put
++                face_[0] = std::clamp(face_[0], -kYawMax, kYawMax);
++                face_[1] = std::clamp(face_[1], 0.0f, kPitchMax);
++                Step(kTickMs / 1000.0f);
++            }
++            last = st;
++            Send(pos_[0], pos_[1]);
++            vTaskDelay(pdMS_TO_TICKS(kTickMs));
++        }
++    }
++
++    // Critically damped spring, velocity and acceleration capped. Parameters
++    // simulated offline: no overshoot, 20 deg settle in ~1.7 s.
++    void Step(float dt) {
++        for (int i = 0; i < 2; i++) {
++            float a = kOmega * kOmega * (target_[i] - pos_[i]) - 2 * kOmega * vel_[i];
++            a = std::clamp(a, -kMaxDegPerSec2, kMaxDegPerSec2);
++            vel_[i] = std::clamp(vel_[i] + a * dt, -kMaxDegPerSec, kMaxDegPerSec);
++            pos_[i] += vel_[i] * dt;
++        }
++    }
++
++    // 1 raw step = 0.3125 deg (stock: raw = zero + deg*3.2).
++    void Send(float yaw, float pitch, uint16_t time_ms = kTickMs) {
++        int raw[2] = {zero_[0] + (int)std::lround(yaw * 3.2f),
++                      zero_[1] + (int)std::lround(pitch * 3.2f)};  // raw up = head up; zero = lowest
++        if (time_ms == kTickMs && raw[0] == last_raw_[0] && raw[1] == last_raw_[1]) return;
++        last_raw_[0] = raw[0]; last_raw_[1] = raw[1];
++        // SYNC_WRITE goal pos/time/speed (addr 42), both servos in one packet.
++        uint8_t data[14];
++        for (int i = 0; i < 2; i++) {
++            uint16_t pos = std::clamp(raw[i], 0, 1000);
++            uint8_t* d = data + i * 7;
++            d[0] = i + 1;
++            d[1] = pos >> 8; d[2] = pos & 0xff;          // big-endian (SCSCL)
++            d[3] = time_ms >> 8; d[4] = time_ms & 0xff;  // travel time
++            d[5] = 0; d[6] = 0;
++        }
++        uint8_t hdr[2] = {42, 6};
++        Packet(0xFE, 0x83, hdr, 2, data, sizeof(data));
++    }
++    int last_raw_[2] = {-1, -1};
++
++    void Write(uint8_t id, uint8_t addr, const uint8_t* val, uint8_t n) {
++        Packet(id, 0x03, &addr, 1, val, n);
++    }
++
++    // FF FF id len inst params... ~checksum
++    void Packet(uint8_t id, uint8_t inst, const uint8_t* a, int na, const uint8_t* b, int nb) {
++        uint8_t buf[32];
++        int n = 0;
++        buf[n++] = 0xFF; buf[n++] = 0xFF; buf[n++] = id;
++        buf[n++] = na + nb + 2; buf[n++] = inst;
++        memcpy(buf + n, a, na); n += na;
++        memcpy(buf + n, b, nb); n += nb;
++        uint8_t sum = 0;
++        for (int i = 2; i < n; i++) sum += buf[i];
++        buf[n++] = ~sum;
++        uart_write_bytes(UART_NUM_1, buf, n);
++    }
++
++    // PY32 expander pin 0 -> output, pull-up, high. Missing expander is not
++    // fatal: the servos may be powered some other way on this variant.
++    static void EnableServoPower(i2c_master_bus_handle_t bus) {
++        if (i2c_master_probe(bus, 0x6F, 200) != ESP_OK) {
++            ESP_LOGW(kTag, "PY32 expander 0x6F not found, skipping servo power enable");
++            return;
++        }
++        i2c_device_config_t dc = {};
++        dc.dev_addr_length = I2C_ADDR_BIT_LEN_7;
++        dc.device_address = 0x6F;
++        dc.scl_speed_hz = 100000;
++        i2c_master_dev_handle_t dev;
++        if (i2c_master_bus_add_device(bus, &dc, &dev) != ESP_OK) return;
++        auto set_bit = [&](uint8_t reg, bool on) {
++            uint8_t v = 0;
++            i2c_master_transmit_receive(dev, &reg, 1, &v, 1, 100);
++            v = on ? (v | 1) : (v & ~1);
++            uint8_t w[2] = {reg, v};
++            i2c_master_transmit(dev, w, 2, 100);
++        };
++        set_bit(0x03, true);   // mode: output
++        set_bit(0x0B, false);  // no pull-down
++        set_bit(0x09, true);   // pull-up
++        set_bit(0x05, true);   // VM EN high
++        vTaskDelay(pdMS_TO_TICKS(200));
++        ESP_LOGI(kTag, "servo power enabled");
++    }
++};
 diff --git a/main/boards/m5stack/core-s3/m5stack_core_s3.cc b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
-index 997106a..eae3b30 100644
+index 83d1259..da620c8 100644
 --- a/main/boards/m5stack/core-s3/m5stack_core_s3.cc
 +++ b/main/boards/m5stack/core-s3/m5stack_core_s3.cc
-@@ -199,28 +199,41 @@ private:
+@@ -6,6 +6,8 @@
+ #include "power_save_timer.h"
+ #include "i2c_device.h"
+ #include "axp2101.h"
++#include "head_motion.h"
++#include "face_tracker.h"
+ 
+ #include <esp_log.h>
+ #include <driver/i2c_master.h>
+@@ -120,6 +122,8 @@ class M5StackCoreS3Board : public WifiBoard {
+ private:
+     i2c_master_bus_handle_t i2c_bus_;
+     Pmic* pmic_;
++    HeadMotion head_;
++    FaceTracker face_;
+     Aw9523* aw9523_;
+     Ft6336* ft6336_;
+     LcdDisplay* display_;
+@@ -128,7 +132,7 @@ private:
+     PowerSaveTimer* power_save_timer_;
+ 
+     void InitializePowerSaveTimer() {
+-        power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
++        power_save_timer_ = new PowerSaveTimer(-1, -1, -1);  // vinci: never dim, never shut down
+         power_save_timer_->OnEnterSleepMode([this]() {
+             GetDisplay()->SetPowerSaveMode(true);
+             GetBacklight()->SetBrightness(10);
+@@ -195,28 +199,37 @@ private:
      void PollTouchpad() {
          static bool was_touched = false;
          static int64_t touch_start_time = 0;
@@ -659,13 +1264,9 @@ index 997106a..eae3b30 100644
 +                return;
 +            }
 +            if (display_ && display_->IsGrokBotPickerVisible()) {
-+                int tx = last_x;
-+                int ty = last_y;
-+                app.Schedule([this, tx, ty]() {
-+                    if (display_) {
-+                        display_->HandleGrokBotPickerTouch(tx, ty);
-+                    }
-+                });
++                // alfred v1.4: act right here on finger-up instead of queueing
++                // behind whatever the main task is doing.
++                display_->HandleGrokBotPickerTouch(last_x, last_y);
 +                return;
 +            }
 +            if (touch_duration < TOUCH_THRESHOLD_MS && app.GetDeviceState() == kDeviceStateIdle) {
@@ -674,24 +1275,46 @@ index 997106a..eae3b30 100644
                  app.ToggleChatState();
              }
          }
-@@ -394,6 +407,9 @@ public:
+@@ -341,6 +354,8 @@ public:
+         InitializeCamera();
+         InitializeFt6336TouchPad();
+         GetBacklight()->RestoreBrightness();
++        head_.Start(i2c_bus_);
++        face_.Start(camera_, &head_);
+     }
  
-     virtual void OnEmotion(const char* emotion) override { head_.OnEmotion(emotion); }
-     virtual void PauseVision(int ms) override { face_.Pause(ms); }
+     virtual AudioCodec* GetAudioCodec() override {
+@@ -383,9 +398,20 @@ public:
+         if (level != PowerSaveLevel::LOW_POWER) {
+             power_save_timer_->WakeUp();
+         }
+-        WifiBoard::SetPowerSaveLevel(level);
++        // alfred v1.4: this desk robot is USB powered and must react instantly to
++        // server pushes (glance cards, picker, speech). WIFI_PS_MAX_MODEM while idle
++        // adds up to ~300 ms latency per incoming packet, so stay in performance.
++        (void)level;
++        WifiBoard::SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+     }
+ 
++    virtual void OnEmotion(const char* emotion) override { head_.OnEmotion(emotion); }
++    virtual void PauseVision(int ms) override { face_.Pause(ms); }
 +    virtual void RequestVisionFrame() override { face_.RequestVisionFrame(); }
 +    virtual void SetSentryMode(bool enabled) override { head_.SetSentryMode(enabled); face_.SetSentryMode(enabled); }
 +    virtual void SetMusicMood(bool playing) override { head_.SetMusicMood(playing); }
- 
++    virtual void SetCameraStream(bool enabled, int fps) override { face_.SetCameraStream(enabled, fps); }
++
      virtual Backlight *GetBacklight() override {
          static CustomBacklight backlight(pmic_);
+         return &backlight;
 diff --git a/main/display/display.h b/main/display/display.h
-index e7fa6fa..41fbc74 100644
+index e7fa6fa..4344074 100644
 --- a/main/display/display.h
 +++ b/main/display/display.h
-@@ -44,6 +44,10 @@ public:
+@@ -44,6 +44,11 @@ public:
      virtual void ShowNotification(const char* notification, int duration_ms = 3000);
      virtual void ShowNotification(const std::string& notification, int duration_ms = 3000);
      virtual void SetEmotion(const char* emotion);
++    virtual void SetEyeAnimationPaused(bool paused, int resume_after_ms = 0) { (void)paused; (void)resume_after_ms; }
 +    virtual void ShowGrokBotPicker(const std::string& selected_id) { (void)selected_id; }
 +    virtual void HideGrokBotPicker() {}
 +    virtual bool IsGrokBotPickerVisible() const { return false; }
@@ -2292,7 +2915,7 @@ index 0000000..0ed1266
 +    .data = kAvatar_finn_dyer_map,
 +};
 diff --git a/main/display/lcd_display.cc b/main/display/lcd_display.cc
-index 3b191fb..3d85e2c 100644
+index 3462ac0..7a9bb2d 100644
 --- a/main/display/lcd_display.cc
 +++ b/main/display/lcd_display.cc
 @@ -1,3 +1,5 @@
@@ -2301,10 +2924,73 @@ index 3b191fb..3d85e2c 100644
  #include "lcd_display.h"
  #include "assets/lang_config.h"
  #include "gif/lvgl_gif.h"
-@@ -1382,3 +1384,111 @@ void LcdDisplay::SetHideSubtitle(bool hide) {
+@@ -79,7 +81,10 @@ LcdDisplay::LcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_
+ 
+     // Load theme from settings
+     Settings settings("display", false);
+-    std::string theme_name = settings.GetString("theme", "light");
++    // ponytail: pinned to dark because NVS holds "light" from first boot and
++    // there is no way to change it on the device. Restore the settings
++    // lookup once theme switching is reachable.
++    std::string theme_name = "dark";
+     current_theme_ = LvglThemeManager::GetInstance().GetTheme(theme_name);
+ 
+     // Create a timer to hide the preview image
+@@ -163,9 +168,12 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
+ 
+     ESP_LOGI(TAG, "Initialize LVGL port");
+     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+-    port_cfg.task_priority = 1;
++    // alfred v1.4: priority 1 let the opus codec (2), audio output (4) and audio
++    // input (8) tasks starve redraws, so animations and touch feedback stuttered.
++    // Priority 5 keeps the UI ahead of codec work but below mic/wake-word capture.
++    port_cfg.task_priority = 5;
+ #if CONFIG_SOC_CPU_CORES_NUM > 1
+-    port_cfg.task_affinity = 1;
++    port_cfg.task_affinity = 0;  // vinci: core 1 is for face detection only
+ #endif
+     lvgl_port_init(&port_cfg);
+ 
+@@ -1379,3 +1387,155 @@ void LcdDisplay::SetHideSubtitle(bool hide) {
          }
      }
  }
++
++void LcdDisplay::SetEyeAnimationPaused(bool paused, int resume_after_ms) {
++    {
++        DisplayLockGuard lock(this);
++        if (gif_controller_) {
++            if (paused) {
++                gif_controller_->Pause();
++            } else {
++                gif_controller_->Resume();
++            }
++        }
++        eye_paused_for_overlay_ = paused;
++    }
++    if (eye_resume_timer_ != nullptr) {
++        esp_timer_stop(eye_resume_timer_);
++    }
++    if (paused && resume_after_ms > 0) {
++        if (eye_resume_timer_ == nullptr) {
++            esp_timer_create_args_t args = {
++                .callback = [](void* arg) {
++                    static_cast<LcdDisplay*>(arg)->SetEyeAnimationPaused(false);
++                },
++                .arg = this,
++                .dispatch_method = ESP_TIMER_TASK,
++                .name = "eye_resume",
++                .skip_unhandled_events = true,
++            };
++            if (esp_timer_create(&args, &eye_resume_timer_) != ESP_OK) {
++                eye_resume_timer_ = nullptr;
++            }
++        }
++        if (eye_resume_timer_ != nullptr) {
++            esp_timer_start_once(eye_resume_timer_, (int64_t)resume_after_ms * 1000);
++        }
++    }
++}
 +
 +void LcdDisplay::HideGrokBotPicker() {
 +    DisplayLockGuard lock(this);
@@ -2316,7 +3002,11 @@ index 3b191fb..3d85e2c 100644
 +        lv_obj_delete(grok_picker_overlay_);
 +        grok_picker_overlay_ = nullptr;
 +    }
++    bool was_visible = grok_picker_visible_;
 +    grok_picker_visible_ = false;
++    if (was_visible && gif_controller_) {
++        gif_controller_->Resume();
++    }
 +}
 +
 +void LcdDisplay::ShowGrokBotPicker(const std::string& selected_id) {
@@ -2389,6 +3079,10 @@ index 3b191fb..3d85e2c 100644
 +    }, 20000, this);
 +    lv_timer_set_repeat_count(grok_picker_timer_, 1);
 +    grok_picker_visible_ = true;
++    // alfred v1.4: the eyes are fully covered, so stop decoding GIF frames underneath.
++    if (gif_controller_) {
++        gif_controller_->Pause();
++    }
 +}
 +
 +void LcdDisplay::HandleGrokBotPickerTouch(int x, int y) {
@@ -2414,23 +3108,34 @@ index 3b191fb..3d85e2c 100644
 +    Application::GetInstance().SelectGrokBot(id, name);
 +}
 diff --git a/main/display/lcd_display.h b/main/display/lcd_display.h
-index 9f963e9..8d67c3f 100644
+index 9f963e9..ecd3157 100644
 --- a/main/display/lcd_display.h
 +++ b/main/display/lcd_display.h
-@@ -29,6 +29,9 @@ protected:
+@@ -6,6 +6,7 @@
+ 
+ #include <esp_lcd_panel_io.h>
+ #include <esp_lcd_panel_ops.h>
++#include <esp_timer.h>
+ #include <atomic>
+ #include <memory>
+ 
+@@ -29,6 +30,11 @@ protected:
      std::unique_ptr<LvglGif> gif_controller_ = nullptr;
      lv_obj_t* emoji_box_ = nullptr;
      lv_obj_t* chat_message_label_ = nullptr;
 +    lv_obj_t* grok_picker_overlay_ = nullptr;
 +    lv_timer_t* grok_picker_timer_ = nullptr;
 +    bool grok_picker_visible_ = false;
++    esp_timer_handle_t eye_resume_timer_ = nullptr;
++    bool eye_paused_for_overlay_ = false;
      esp_timer_handle_t preview_timer_ = nullptr;
      std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
      bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
-@@ -49,6 +52,10 @@ public:
+@@ -49,6 +55,11 @@ public:
      virtual void ClearChatMessages() override;
      virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
      virtual void SetupUI() override;
++    virtual void SetEyeAnimationPaused(bool paused, int resume_after_ms = 0) override;
 +    virtual void ShowGrokBotPicker(const std::string& selected_id) override;
 +    virtual void HideGrokBotPicker() override;
 +    virtual bool IsGrokBotPickerVisible() const override { return grok_picker_visible_; }
@@ -2438,6 +3143,30 @@ index 9f963e9..8d67c3f 100644
      // Add theme switching function
      virtual void SetTheme(Theme* theme) override;
  
+diff --git a/main/display/lvgl_display/gif/lvgl_gif.cc b/main/display/lvgl_display/gif/lvgl_gif.cc
+index de00257..8126561 100644
+--- a/main/display/lvgl_display/gif/lvgl_gif.cc
++++ b/main/display/lvgl_display/gif/lvgl_gif.cc
+@@ -62,7 +62,7 @@ void LvglGif::Start() {
+         timer_ = lv_timer_create([](lv_timer_t* timer) {
+             LvglGif* gif_obj = static_cast<LvglGif*>(lv_timer_get_user_data(timer));
+             gif_obj->NextFrame();
+-        }, 10, this);
++        }, 20, this);  // alfred v1.4: eye frames are >=40 ms apart; 10 ms ticks just wasted LVGL time
+     }
+ 
+     if (timer_) {
+diff --git a/main/idf_component.yml b/main/idf_component.yml
+index 2473f56..35b81a0 100644
+--- a/main/idf_component.yml
++++ b/main/idf_component.yml
+@@ -1,5 +1,6 @@
+ ## IDF Component Manager Manifest File
+ dependencies:
++  espressif/human_face_detect: "~0.5.0"  # vinci: face tracking
+   waveshare/esp_lcd_sh8601: 1.0.2
+   espressif/esp_lcd_co5300: ^2.1.0
+   espressif/esp_lcd_ili9341: ^2.1.0
 diff --git a/main/protocols/protocol.cc b/main/protocols/protocol.cc
 index ac591b5..3fa4403 100644
 --- a/main/protocols/protocol.cc
@@ -2513,21 +3242,16 @@ index cfa0dd2..68afa28 100644
  protected:
      std::function<void(const cJSON* root)> on_incoming_json_;
 diff --git a/partitions/v2/16m_vinci.csv b/partitions/v2/16m_vinci.csv
-index 32c1b0b..308a8b3 100644
---- a/partitions/v2/16m_vinci.csv
+new file mode 100644
+index 0000000..308a8b3
+--- /dev/null
 +++ b/partitions/v2/16m_vinci.csv
-@@ -1,10 +1,9 @@
--# Vinci: mirrors the partition table already on Alex's CoreS3 (read from
--# flash 0x8000), so the table itself never needs reflashing and NVS stays.
+@@ -0,0 +1,9 @@
 +# Alfred 16MB partition table (NVS stays at 0x9000; 5.375MB OTA slots + 5MB assets for MultiNet7 English)
- # Name,   Type, SubType, Offset,   Size, Flags
- nvs,      data, nvs,     0x9000,   0x4000,
- otadata,  data, ota,     0xd000,   0x2000,
- phy_init, data, phy,     0xf000,   0x1000,
--ota_0,    app,  ota_0,   0x20000,  0x4F0000,
--ota_1,    app,  ota_1,   0x510000, 0x4F0000,
--assets,   data, spiffs,  0xa00000, 0x400000,
--coredump, data, coredump,0xe00000, 0x10000,
++# Name,   Type, SubType, Offset,   Size, Flags
++nvs,      data, nvs,     0x9000,   0x4000,
++otadata,  data, ota,     0xd000,   0x2000,
++phy_init, data, phy,     0xf000,   0x1000,
 +ota_0,    app,  ota_0,   0x20000,  0x560000,
 +ota_1,    app,  ota_1,   0x580000, 0x560000,
 +assets,   data, spiffs,  0xae0000, 0x500000,

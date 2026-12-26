@@ -170,7 +170,9 @@ func (s *wsSession) handleVisionFrame(ctx context.Context, msg map[string]any) {
 	if mime == "" {
 		mime = "image/jpeg"
 	}
-	defaultVisionCache.Put(s.deviceID, mime, b64, time.Now())
+	now := time.Now()
+	defaultVisionCache.Put(s.deviceID, mime, b64, now)
+	defaultCameraHub.Publish(b64, now)
 
 	if va, ok := s.rt.(VisionAware); ok {
 		if err := va.SendImage(mime, b64); err != nil {

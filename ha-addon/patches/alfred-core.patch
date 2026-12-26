@@ -1,8 +1,8 @@
 diff --git a/stackchan-server/server/internal/cmd/cmd.go b/stackchan-server/server/internal/cmd/cmd.go
-index e143bde..b59cc7f 100644
+index e143bde..9a7b85e 100644
 --- a/stackchan-server/server/internal/cmd/cmd.go
 +++ b/stackchan-server/server/internal/cmd/cmd.go
-@@ -53,6 +53,43 @@ var (
+@@ -53,6 +53,49 @@ var (
  				ai.HandleWS(r.Response.Writer, r.Request)
  			})
  
@@ -30,6 +30,12 @@ index e143bde..b59cc7f 100644
 +			})
 +			s.BindHandler("/alfred/speak-from-grok", func(r *ghttp.Request) {
 +				ai.HandleSpeakFromGrok(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/alfred/camera/snapshot.jpg", func(r *ghttp.Request) {
++				ai.HandleCameraSnapshot(r.Response.Writer, r.Request)
++			})
++			s.BindHandler("/alfred/camera/stream", func(r *ghttp.Request) {
++				ai.HandleCameraStream(r.Response.Writer, r.Request)
 +			})
 +			ai.StartGotToGoMonitor()
 +			ai.StartMoodAndGlanceLoops()
@@ -171,6 +177,49 @@ index eee7797..5ad4abb 100644
  		if dispErr != nil {
  			result = "error: " + dispErr.Error()
  		}
+diff --git a/stackchan-server/server/internal/service/ai/ota_proxy.go b/stackchan-server/server/internal/service/ai/ota_proxy.go
+index 59e32d6..ca201a6 100644
+--- a/stackchan-server/server/internal/service/ai/ota_proxy.go
++++ b/stackchan-server/server/internal/service/ai/ota_proxy.go
+@@ -1,6 +1,7 @@
+ /*
+ SPDX-FileCopyrightText: 2026 M5Stack Technology CO LTD
+ SPDX-License-Identifier: MIT
++Alfred StackChan Server: OTA endpoint with optional ai.public_ws_url override.
+ */
+ 
+ package ai
+@@ -16,14 +17,25 @@ import (
+ 
+ var otaCtx = gctx.New()
+ 
+-// HandleOTA responds to device OTA checks with a synthetic response pointing to
+-// our local WebSocket simulator. No upstream Xiaozhi contact is made.
+ func HandleOTA(w http.ResponseWriter, r *http.Request) {
+ 	cfg := g.Cfg()
+-	localHost := cfg.MustGet(otaCtx, "ai.local_host", "127.0.0.1").String()
+-	localPort := cfg.MustGet(otaCtx, "ai.local_port", 12800).Int()
++	publicWsURL := cfg.MustGet(otaCtx, "ai.public_ws_url", "").String()
++
++	var resp map[string]any
++	if publicWsURL != "" {
++		resp = map[string]any{
++			"websocket": map[string]any{
++				"url":     publicWsURL,
++				"token":   "",
++				"version": 3,
++			},
++		}
++	} else {
++		localHost := cfg.MustGet(otaCtx, "ai.local_host", "127.0.0.1").String()
++		localPort := cfg.MustGet(otaCtx, "ai.local_port", 12800).Int()
++		resp = otaResponse(localHost, localPort)
++	}
+ 
+-	resp := otaResponse(localHost, localPort)
+ 	w.Header().Set("Content-Type", "application/json")
+ 	_ = json.NewEncoder(w).Encode(resp)
+ }
 diff --git a/stackchan-server/server/internal/service/ai/provider.go b/stackchan-server/server/internal/service/ai/provider.go
 index 1ddbd06..3e3f7a4 100644
 --- a/stackchan-server/server/internal/service/ai/provider.go
@@ -224,7 +273,7 @@ index 1ddbd06..3e3f7a4 100644
  
  	case "openai", "":
 diff --git a/stackchan-server/server/internal/service/ai/ws_simulator.go b/stackchan-server/server/internal/service/ai/ws_simulator.go
-index 90352e2..588d544 100644
+index 90352e2..a050519 100644
 --- a/stackchan-server/server/internal/service/ai/ws_simulator.go
 +++ b/stackchan-server/server/internal/service/ai/ws_simulator.go
 @@ -26,6 +26,7 @@ import (
@@ -299,16 +348,17 @@ index 90352e2..588d544 100644
  		case "abort":
  			s.activity.playbackDone(time.Now())
  			s.vad.reset()
-@@ -459,6 +484,8 @@ func (s *wsSession) handleHello(ctx context.Context) {
+@@ -459,6 +484,9 @@ func (s *wsSession) handleHello(ctx context.Context) {
  	if aware, ok := s.rt.(AsyncDeliveryAware); ok {
  		aware.SetDeliveryReady(true)
  	}
 +	s.syncSentryState()
 +	go broadcastGlanceSync()
++	go ResyncCameraStream()
  	g.Log().Infof(ctx, "[WS] device=%s session=%s hello OK", s.deviceID, sessionID)
  }
  
-@@ -623,8 +650,43 @@ func (s *wsSession) pingLoop(ctx context.Context) {
+@@ -623,8 +651,43 @@ func (s *wsSession) pingLoop(ctx context.Context) {
  			s.writeMu.Lock()
  			_ = s.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
  			s.writeMu.Unlock()
